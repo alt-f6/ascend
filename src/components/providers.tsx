@@ -1,0 +1,82 @@
+"use client";
+
+import { useEffect } from "react";
+import { usePathname } from "next/navigation";
+import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { Button } from "@/components/ui/button";
+import { flush, getDB, initStore, mutate, useDB, useLoadError, useSaveError } from "@/lib/store";
+import { submitExpiredSessions } from "@/lib/session";
+import { createBackup } from "@/lib/db";
+import { downloadText } from "@/lib/actions";
+import { AppShell } from "./app-shell";
+
+function isPracticeRoute(path: string) {
+  return /^\/practice\/[^/]+$/.test(path);
+}
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  const db = useDB();
+  const error = useLoadError();
+  const saveError = useSaveError();
+  const pathname = usePathname();
+
+  useEffect(() => {
+    void initStore();
+  }, []);
+
+  const practice = isPracticeRoute(pathname);
+  const theme = db ? (practice ? db.settings.practiceTheme : db.settings.theme) : "dark";
+  const nextDeadline = Object.values(db?.sessions ?? {}).reduce((next, s) =>
+    s.status === "in_progress" && s.deadlineAt !== null && pathname !== `/practice/${s.id}`
+      ? Math.min(next, s.deadlineAt) : next, Infinity);
+
+  useEffect(() => {
+    if (!Number.isFinite(nextDeadline)) return;
+    const timer = setTimeout(() => mutate(submitExpiredSessions), Math.max(0, Math.ceil(nextDeadline - Date.now())));
+    return () => clearTimeout(timer);
+  }, [nextDeadline]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle("dark", theme === "dark");
+    root.style.colorScheme = theme;
+  }, [theme]);
+
+  return (
+    <TooltipProvider delayDuration={300}>
+      {error ? (
+        <div className="flex min-h-screen items-center justify-center p-6">
+          <div className="max-w-md rounded-lg border border-border bg-card p-6">
+            <h1 className="text-base font-semibold">Local data could not be loaded</h1>
+            <p className="mt-2 text-sm text-muted-foreground">{error}</p>
+            <p className="mt-2 text-sm text-muted-foreground">
+              Your data has not been modified. Check that IndexedDB is available (private browsing may block it) and reload.
+            </p>
+          </div>
+        </div>
+      ) : !db ? (
+        <div className="flex min-h-screen items-center justify-center">
+          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+            <span className="size-2 animate-pulse rounded-full bg-brand" /> Loading Ascend…
+          </div>
+        </div>
+      ) : practice ? (
+        children
+      ) : (
+        <AppShell>{children}</AppShell>
+      )}
+      {saveError && (
+        <div role="alert" className="fixed inset-x-0 top-0 z-50 flex flex-wrap items-center justify-center gap-2 border-b border-error bg-background p-2 text-sm">
+          <span>Changes are unsaved. {saveError}</span>
+          <Button size="sm" variant="outline" onClick={() => void flush()}>Retry save</Button>
+          <Button size="sm" variant="outline" onClick={() => {
+            const current = getDB();
+            if (current) downloadText("ascend-unsaved-backup.json", createBackup(current));
+          }}>Download unsaved backup</Button>
+        </div>
+      )}
+      <Toaster theme={theme} position="bottom-right" />
+    </TooltipProvider>
+  );
+}
