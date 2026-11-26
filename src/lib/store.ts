@@ -1,11 +1,11 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import { COLLECTIONS, DB_SCHEMA_VERSION, migrate, seedDB } from "./db";
+import { COLLECTIONS, DB_SCHEMA_VERSION, migrate, recoveryExport, seedDB } from "./db";
 import { createIndexedDBAdapter, type StorageAdapter, type StorageSnapshot } from "./storage";
-import { reconcileTimers } from "./exam-run";
+import { findActiveRun, reconcileTimers } from "./exam-run";
 import { normalizeText } from "./ids";
-import type { Collection, DB } from "./types";
+import type { Collection, DB, ExamRun } from "./types";
 
 /**
  * Optimistic client store. Writes start immediately and commit atomically,
@@ -17,6 +17,7 @@ type Listener = () => void;
 let state: DB | null = null;
 let baseline: DB | null = null;
 let baselineRevision: string | null = null;
+let savedActiveRun: ExamRun | undefined;
 let generation = "";
 let loadError: string | null = null;
 let saveError: string | null = null;
@@ -33,6 +34,7 @@ function emit() {
 
 function accept(snapshot: StorageSnapshot, db: DB) {
   state = baseline = db;
+  savedActiveRun = findActiveRun(db);
   baselineRevision = snapshot.revision;
   generation = snapshot.generation;
   emit();
@@ -138,53 +140,58 @@ function mergeChanges(before: DB, after: DB, latest: DB, keys: readonly Collecti
   return merged;
 }
 
+function dropUncommittedRun(db: DB, runId: string): DB {
+  const moduleIds = new Set(Object.values(db.sessions).filter((s) => s.examRunId === runId).map((s) => s.id));
+  if (Object.values(db.attempts).some((a) => moduleIds.has(a.sessionId)))
+    throw new Error("Another tab started a practice test. This tab still has unsaved attempts.");
+  const examRuns = { ...db.examRuns };
+  delete examRuns[runId];
+  const sessions = Object.fromEntries(Object.entries(db.sessions).filter(([id]) => !moduleIds.has(id)));
+  return { ...db, examRuns, sessions };
+}
+
 async function savePending(): Promise<boolean> {
+  let adoptedRun = false;
   try {
     while (state && baseline && adapter && state !== baseline) {
       const before = baseline;
       const after = state;
-      const keys = COLLECTIONS.filter((k) => before[k] !== after[k]);
+      let desired = after;
+      let discardedRunId: string | undefined;
       const snapshot = await adapter.update((latest) => {
         if (!latest.data || latest.generation !== generation || latest.data.schemaVersion !== DB_SCHEMA_VERSION)
           throw new Error("The saved database was replaced or updated by another version of Ascend.");
-        const db = latest.revision === baselineRevision ? after : mergeChanges(before, after, migrate(latest.data), keys);
-        // Checked inside the write transaction: two tabs starting from the same snapshot each
-        // pass their local guard, and record-level merging would otherwise keep both runs.
-        if (Object.values(db.examRuns).filter((r) => r.status === "in_progress").length > 1) throw new ActiveRunConflict();
+        const sameRevision = latest.revision === baselineRevision;
+        const current = sameRevision ? before : migrate(latest.data);
+        const localRun = findActiveRun(after);
+        const remoteRun = findActiveRun(current);
+        // Only the losing start is discarded. Merge unrelated edits in this same transaction.
+        if (localRun && remoteRun && localRun.id !== remoteRun.id && !Object.hasOwn(before.examRuns, localRun.id)) {
+          discardedRunId = localRun.id;
+          desired = dropUncommittedRun(after, discardedRunId);
+        }
+        const keys = COLLECTIONS.filter((k) => before[k] !== desired[k]);
+        const db = sameRevision ? desired : mergeChanges(before, desired, current, keys);
+        if (Object.values(db.examRuns).filter((r) => r.status === "in_progress").length > 1)
+          throw new Error("Another tab already started a practice test.");
         return keys.length ? { db, keys } : null;
       });
       const committed = snapshot.data as unknown as DB;
       saveError = null;
-      baseline = state === after ? committed : after;
-      baselineRevision = baseline === committed || committed === after ? snapshot.revision : null;
+      savedActiveRun = findActiveRun(committed);
       if (state === after) state = committed;
+      else if (discardedRunId) state = dropUncommittedRun(state, discardedRunId);
+      if (discardedRunId) adoptedRun = true;
+      baseline = state === committed ? committed : desired;
+      baselineRevision = baseline === committed || committed === desired ? snapshot.revision : null;
       channel?.postMessage(snapshot.revision);
       emit();
     }
-    return true;
+    return !adoptedRun;
   } catch (e) {
-    if (e instanceof ActiveRunConflict && adapter) {
-      // The competing start already committed: drop this tab's start and open the committed state.
-      try {
-        const latest = await adapter.load();
-        if (latest.data) {
-          saveError = null;
-          accept(latest, migrate(latest.data));
-          return false;
-        }
-      } catch {
-        // Fall through and surface the conflict.
-      }
-    }
     saveError = (e as Error).message || "Could not save to IndexedDB.";
     emit();
     return false;
-  }
-}
-
-class ActiveRunConflict extends Error {
-  constructor() {
-    super("Another tab already started a practice test.");
   }
 }
 
@@ -207,6 +214,18 @@ export function flush(): Promise<boolean> {
 
 export function getDB(): DB | null {
   return state;
+}
+
+export async function getRecoveryDownload(): Promise<{ name: string; text: string }> {
+  if (!adapter) throw new Error("Local storage is unavailable.");
+  const snapshot = await adapter.load();
+  if (!state || !snapshot.data) throw new Error("Could not verify the saved practice test.");
+  const saved = migrate(snapshot.data);
+  const sealed = findActiveRun(state) || findActiveRun(saved);
+  return {
+    name: sealed ? "ascend-unsaved-responses.json" : "ascend-unsaved-backup.json",
+    text: recoveryExport(state, saved),
+  };
 }
 
 export function mutate(fn: (db: DB) => DB): DB | null {
@@ -265,10 +284,15 @@ export function useSaveError(): string | null {
   return useSyncExternalStore(subscribe, () => saveError, () => null);
 }
 
+export function useSavedActiveRun(): ExamRun | undefined {
+  return useSyncExternalStore(subscribe, () => savedActiveRun, () => undefined);
+}
+
 /** For tests only. */
 export function __resetStore() {
   state = baseline = null;
   baselineRevision = null;
+  savedActiveRun = undefined;
   generation = "";
   loadError = null;
   saveError = null;

@@ -2,7 +2,7 @@ import { availableScopes, BREAK_MINUTES, EXAM_BLUEPRINT, SLOT_INFO, slotsFor, ST
 import { uid } from "./ids";
 import { CURRENT_ROUTING_VERSION, ROUTING_CONFIGS, routeSection } from "./routing";
 import { CURRENT_SCORING_VERSION, SCORING_CONFIGS } from "./scoring";
-import { attemptCorrectness, attemptId, createSession, submitExpiredSessions, submitSession } from "./session";
+import { attemptCorrectness, attemptId, createSession, MAX_TICK_MS, submitExpiredSessions, submitSession } from "./session";
 import type { DB, ExamRun, ExamRunMode, ExamScope, ExamStage, ExamStep, ModuleSlotId, Session } from "./types";
 
 /**
@@ -20,6 +20,12 @@ import type { DB, ExamRun, ExamRunMode, ExamScope, ExamStage, ExamStep, ModuleSl
  */
 
 export const LATE_START_GRACE_MS = 60_000;
+
+/** Only a timely callback during continuous presence can start the next module's clock. */
+export function expiryObservedWhilePresent(deadlineAt: number, now: number, continuousPresence: boolean, callbackGapMs: number): boolean {
+  const overdueMs = now - deadlineAt;
+  return continuousPresence && callbackGapMs <= MAX_TICK_MS && overdueMs >= 0 && overdueMs <= MAX_TICK_MS;
+}
 
 export function moduleSessionId(runId: string, stage: ExamStage): string {
   return `${runId}-${stage}`;
@@ -330,11 +336,13 @@ export function validateAdaptiveGraph(db: DB): string[] {
       continue;
     }
     if (JSON.stringify(run.steps) !== JSON.stringify(stepsFor(run.scope))) problems.push(`${where}: steps do not match its scope`);
-    if (!ROUTING_CONFIGS[run.routingVersion]) problems.push(`${where}: unsupported routing version ${run.routingVersion}`);
-    if (!SCORING_CONFIGS[run.scoringVersion]) problems.push(`${where}: unsupported scoring version ${run.scoringVersion}`);
+    if (!availableScopes(exam).includes(run.scope)) problems.push(`${where}: exam lacks modules required by its scope`);
+    if (!Object.hasOwn(ROUTING_CONFIGS, run.routingVersion)) problems.push(`${where}: unsupported routing version ${run.routingVersion}`);
+    if (!Object.hasOwn(SCORING_CONFIGS, run.scoringVersion)) problems.push(`${where}: unsupported scoring version ${run.scoringVersion}`);
     const completed = run.status === "completed";
     if (completed !== Boolean(run.completedAt) || (run.abandonedAt && !completed)) problems.push(`${where}: inconsistent terminal state`);
     if (run.break && !run.steps.includes("break")) problems.push(`${where}: has a break but its scope has none`);
+    const lastModule = run.steps.findLast((step) => step !== "break" && run.modules[step]);
     let blocked = false;
     for (const step of run.steps) {
       if (step === "break") {
@@ -361,9 +369,18 @@ export function validateAdaptiveGraph(db: DB): string[] {
       if (stage === 2 && info && run.routing[section]?.branch !== info.branch) problems.push(`${where}: ${step} does not follow the recorded route`);
       if (blocked) problems.push(`${where}: ${step} began before an earlier step finished`);
       if (s.status !== "submitted") {
-        if (completed && !run.abandonedAt) problems.push(`${where}: completed with an unsubmitted module`);
+        if (completed) problems.push(`${where}: completed with an unsubmitted module`);
         blocked = true;
+        continue;
       }
+      // Abandoning a module records only answered items. An ordinary submission records skips too.
+      const abandonedModule = run.abandonedAt && step === lastModule
+        && (s.submittedAt === run.abandonedAt || (s.autoSubmitted && s.deadlineAt !== null
+          && s.submittedAt === new Date(s.deadlineAt).toISOString() && Date.parse(run.abandonedAt) >= s.deadlineAt))
+        && (stage !== 1 || !run.routing[section]) && !(step === "rw2" && run.break);
+      if (s.questionIds.some((qid) => (!abandonedModule || s.responses[qid]?.answer?.trim())
+        && !Object.hasOwn(db.attempts, attemptId(s.id, qid))))
+        problems.push(`${where}: ${step} is missing attempts for submitted questions`);
     }
     if (completed && !run.abandonedAt && run.steps.some((x) => x !== "break" && !run.modules[x])) problems.push(`${where}: completed without every module`);
   }

@@ -55,11 +55,15 @@ const DIFF_RANK: Record<Difficulty, number> = { easy: 0, medium: 1, hard: 2 };
 const RW_DOMAIN_ORDER = ["rw.craft-and-structure", "rw.information-and-ideas", "rw.standard-english-conventions", "rw.expression-of-ideas"];
 
 /** Headers must match exactly (after normalization) for module files to join one exam, including routing. */
-function sameHeader(a: Pick<AdaptiveExam, "title" | "sourceName" | "sections" | "routing">, b: Pick<AdaptiveExam, "title" | "sourceName" | "sections" | "routing">): boolean {
-  return a.title === b.title && a.sourceName === b.sourceName
+function sameHeader(a: ExamHeader, b: ExamHeader): boolean {
+  return a.title === b.title && a.description === b.description && a.sourceName === b.sourceName && a.sourceType === b.sourceType
     && [...new Set(a.sections)].sort().join() === [...new Set(b.sections)].sort().join()
+    && a.provenance.generator === b.provenance.generator && a.provenance.license === b.provenance.license
+    && a.provenance.notes === b.provenance.notes
     && JSON.stringify(a.routing ?? null) === JSON.stringify(b.routing ?? null);
 }
+
+type ExamHeader = Omit<AdaptiveExam, "modules" | "createdAt">;
 
 /**
  * Invariants of the assembled exam (all imported modules together), checked identically for a full
@@ -144,9 +148,19 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
   const source = sourceOf(header);
   const sourceType: SourceType = opts.sample ? "sample" : source.type;
   const sections = [...new Set(header.sections)];
+  const incoming: ExamHeader = {
+    id: header.id,
+    title: header.title,
+    description: header.description ?? "",
+    sourceName: source.name,
+    sourceType,
+    sections,
+    provenance: header.provenance ?? {},
+    ...(header.routing ? { routing: header.routing } : {}),
+  };
   const existing = Object.hasOwn(db.adaptiveExams, header.id) ? db.adaptiveExams[header.id] : undefined;
-  if (existing && !sameHeader(existing, { title: header.title, sourceName: source.name, sections: header.sections, routing: header.routing }))
-    errors.push(`An exam with id "${header.id}" already exists with a different title, source or sections. Module files for one exam must repeat the same "exam" header.`);
+  if (existing && !sameHeader(existing, incoming))
+    errors.push(`An exam with id "${header.id}" already exists with a different title, description, source, sections, provenance or routing. Module files for one exam must repeat the same "exam" header.`);
 
   const placed = new Map<string, { slot: ModuleSlotId; pretest: boolean }>();
   for (const m of Object.values(existing?.modules ?? {})) for (const i of m!.items) placed.set(i.questionId, { slot: m!.slot, pretest: i.pretest });
@@ -254,18 +268,7 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
   }
 
   const modules = { ...existing?.modules, ...Object.fromEntries(newModules.map((m) => [m.slot, m])) };
-  const exam: AdaptiveExam = existing ? { ...existing, modules } : {
-    id: header.id,
-    title: header.title,
-    description: header.description ?? "",
-    sourceName: source.name,
-    sourceType,
-    sections,
-    modules,
-    provenance: header.provenance ?? {},
-    ...(header.routing ? { routing: header.routing } : {}),
-    createdAt: now,
-  };
+  const exam: AdaptiveExam = existing ? { ...existing, modules } : { ...incoming, modules, createdAt: now };
 
   errors.push(...assembledExamErrors(exam, lookup));
   const routes: RouteDistribution[] = [];

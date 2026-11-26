@@ -3,15 +3,15 @@ import { createBackup, emptyDB, parseBackup, recoveryExport } from "@/lib/db";
 import { isExamOnly } from "@/lib/exam";
 import { buildDemoExam } from "@/lib/exam-demo";
 import { applyExamImport, previewExamImport } from "@/lib/exam-import";
-import { responseMatrixCsv, scoreRun, simulatedResults } from "@/lib/exam-report";
-import { abandonExamRun, endBreak, findActiveRun, moduleSessionId, reconcileTimers, runPosition, startExamRun, submitExamModule } from "@/lib/exam-run";
+import { responseMatrixCsv, runDiagnostics, scoreRun, simulatedResults } from "@/lib/exam-report";
+import { abandonExamRun, endBreak, expiryObservedWhilePresent, findActiveRun, moduleSessionId, reconcileTimers, runPosition, startExamRun, submitExamModule } from "@/lib/exam-run";
 import { isValidParams, mle } from "@/lib/irt";
 import { applyPracticeSetImport, previewPracticeSetImport } from "@/lib/importer";
 import { routeSection } from "@/lib/routing";
 import { irtInputSchema } from "@/lib/schemas";
 import { invalidateQuestion, restoreQuestion, updateResponse } from "@/lib/session";
 import { createMemoryAdapter, type StorageAdapter } from "@/lib/storage";
-import { __resetStore, discardUnsaved, flush, getDB, initStore, mutate } from "@/lib/store";
+import { __resetStore, discardUnsaved, flush, getDB, getRecoveryDownload, initStore, mutate } from "@/lib/store";
 import type { DB, ExamStage, Question } from "@/lib/types";
 import { all, answerActive, at, dbWithExam, DEMO_EXAM_ID, T0 } from "./adaptive-helpers";
 import { makeSetJson } from "./helpers";
@@ -31,6 +31,15 @@ function takeRun(db: DB, patterns: Partial<Record<ExamStage, Pattern>>, scope: "
 }
 
 describe("P1 hidden-tab expiry", () => {
+  it("starts the next clock only when an on-time callback observes continuous presence", () => {
+    const deadline = at(35).getTime();
+    expect(expiryObservedWhilePresent(deadline, deadline + 300, true, 1_000)).toBe(true);
+    // A resumed document may be visible at this point, with no callbacks while it was hidden.
+    expect(expiryObservedWhilePresent(deadline, deadline + 300, false, 1_000)).toBe(false);
+    expect(expiryObservedWhilePresent(deadline, deadline + 300, true, 60_000)).toBe(false);
+    expect(expiryObservedWhilePresent(deadline, deadline + 60_000, true, 1_000)).toBe(false);
+  });
+
   it("submits only the expired module when the player is away", () => {
     const { db, runId } = startExamRun(dbWithExam(), { examId: DEMO_EXAM_ID, scope: "math", mode: "strict", now: T0 });
     const expired = submitExamModule(db, runId, { stage: "math1", now: at(36), auto: true, beginNext: false });
@@ -59,6 +68,21 @@ describe("P1 abandonment", () => {
     expect(Object.keys(abandoned.attempts)).toEqual([`${s.id}:${s.questionIds[0]}`]);
     expect(Object.values(abandoned.mistakes).every((m) => m.questionId === s.questionIds[0])).toBe(true);
     expect(abandoned.sessions[s.id].status).toBe("submitted");
+  });
+
+  it("counts submitted skips and excludes untouched items in the abandoned module", () => {
+    const { db, runId } = startExamRun(dbWithExam(), { examId: DEMO_EXAM_ID, scope: "math", mode: "untimed", now: T0 });
+    const m2 = submitExamModule(db, runId, { stage: "math1", now: at(5) });
+    const abandoned = abandonExamRun(m2, runId, at(9));
+    const report = runDiagnostics(abandoned, abandoned.examRuns[runId]);
+    expect(report.rows).toHaveLength(44);
+    expect(report.scored).toEqual({ n: 20, correct: 0 });
+    expect(report.pretest).toEqual({ n: 2, correct: 0 });
+    expect(report.modules[1]).toMatchObject({ total: 22, answered: 0, scored: { n: 0 }, pretest: { n: 0 } });
+    for (const group of [report.byDomain, report.bySkill, report.byDifficulty]) {
+      expect(Object.values(group).reduce((n, tally) => n + tally.n, 0)).toBe(20);
+    }
+    expect(report.slowest.every((r) => r.stage === "math1")).toBe(true);
   });
 });
 
@@ -146,6 +170,37 @@ describe("P1 backup reference graphs", () => {
     expect(parseBackup(JSON.stringify(b))).toMatchObject({ ok: false });
   });
 
+  it.each(["routingVersion", "scoringVersion"])("rejects inherited configuration keys for %s", (field) => {
+    const b = activeBackup();
+    const runId = Object.keys(b.data.examRuns)[0];
+    b.data.examRuns[runId][field] = "constructor";
+    expect(parseBackup(JSON.stringify(b))).toMatchObject({ ok: false, error: expect.stringMatching(/unsupported .* version constructor/) });
+  });
+
+  it("rejects a missing future form when a run uses the scope and accepts the draft alone", () => {
+    const b = activeBackup();
+    delete b.data.adaptiveExams[DEMO_EXAM_ID].modules["math2-higher"];
+    expect(parseBackup(JSON.stringify(b))).toMatchObject({ ok: false, error: expect.stringMatching(/lacks modules required/) });
+    b.data.examRuns = {};
+    b.data.sessions = {};
+    expect(parseBackup(JSON.stringify(b)).ok).toBe(true);
+  });
+
+  it("requires attempts for ordinary submissions and for answered items in abandoned modules", () => {
+    const { db, runId } = startExamRun(dbWithExam(), { examId: DEMO_EXAM_ID, scope: "math", mode: "untimed", now: T0 });
+    const submitted = submitExamModule(db, runId, { stage: "math1", now: at(1), beginNext: false });
+    const b = JSON.parse(createBackup(submitted));
+    delete b.data.attempts[Object.keys(b.data.attempts)[0]];
+    expect(parseBackup(JSON.stringify(b))).toMatchObject({ ok: false, error: expect.stringMatching(/missing attempts/) });
+
+    const answered = answerActive(db, runId, (_q, i) => i === 0 ? true : null, at(1));
+    const abandoned = abandonExamRun(answered, runId, at(2));
+    expect(parseBackup(createBackup(abandoned)).ok).toBe(true);
+    const incomplete = JSON.parse(createBackup(abandoned));
+    delete incomplete.data.attempts[Object.keys(incomplete.data.attempts)[0]];
+    expect(parseBackup(JSON.stringify(incomplete))).toMatchObject({ ok: false, error: expect.stringMatching(/missing attempts/) });
+  });
+
   it("rejects broken session links, step order and multiple active runs", () => {
     const base = activeBackup();
     const runId = Object.keys(base.data.examRuns)[0];
@@ -191,6 +246,24 @@ describe("P1 incremental import invariants", () => {
     const db = applyExamImport(emptyDB(), previewExamImport(emptyDB(), moduleFile(p, "math1"), { now: T0 }));
     const preview = previewExamImport(db, moduleFile(p, "math2-lower", { routing: { method: "theta-cut", thetaCut: 1 } }), { now: T0 });
     expect(preview.ok).toBe(false);
+  });
+
+  it.each([
+    { source: { name: "Fixture source", type: "manual" } },
+    { provenance: { generator: "Fixture generator", license: "New license" } },
+    { description: "A different description" },
+  ])("rejects changed source metadata or provenance at preview and stale apply (%j)", (changed) => {
+    const p = pkg();
+    const header = { source: { name: "Fixture source", type: "ai" }, provenance: { generator: "Fixture generator", license: "Fixture license" } };
+    const first = previewExamImport(emptyDB(), moduleFile(p, "math1", header), { now: T0 });
+    const db = applyExamImport(emptyDB(), first);
+    const conflicting = moduleFile(p, "math2-lower", { ...header, ...changed });
+    expect(previewExamImport(db, conflicting, { now: T0 })).toMatchObject({ ok: false, errors: [expect.stringMatching(/must repeat the same "exam" header/)] });
+    const stale = previewExamImport(emptyDB(), conflicting, { now: T0 });
+    expect(stale.ok).toBe(true);
+    expect(() => applyExamImport(db, stale)).toThrow(/header does not match/);
+    const equivalent = { ...header, provenance: { license: header.provenance.license, generator: header.provenance.generator } };
+    expect(previewExamImport(db, moduleFile(p, "math2-lower", equivalent), { now: T0 }).ok).toBe(true);
   });
 
   it("re-validates the assembled exam when applying", () => {
@@ -272,6 +345,33 @@ describe("P1 conflicting saves: recovery export and resume", () => {
     expect(recoveryExport(dbWithExam())).toContain("correctAnswer");
   });
 
+  it("redacts recovery after a failed abandonment and preserves the unsaved response", async () => {
+    const { db, runId } = startExamRun(dbWithExam(), { examId: DEMO_EXAM_ID, scope: "math", mode: "untimed", now: T0 });
+    const memory = createMemoryAdapter(db as unknown as Record<string, unknown>);
+    await initStore({
+      load: () => memory.load(),
+      update: (change) => memory.update((snapshot) => {
+        const write = change(snapshot);
+        if (write) throw new Error("write rejected");
+        return null;
+      }),
+    });
+    const sid = moduleSessionId(runId, "math1");
+    const qid = db.sessions[sid].questionIds[0];
+    mutate((d) => {
+      const s = updateResponse(d.sessions[sid], qid, { answer: "B" }, at(1).getTime());
+      return abandonExamRun({ ...d, sessions: { ...d.sessions, [sid]: s } }, runId, at(2));
+    });
+    expect(await flush()).toBe(false);
+    expect(findActiveRun(getDB()!)).toBeUndefined();
+    const download = await getRecoveryDownload();
+    expect(download.name).toBe("ascend-unsaved-responses.json");
+    expect(download.text).not.toContain("correctAnswer");
+    expect(JSON.parse(download.text)).toMatchObject({
+      kind: "ascend.unsavedResponses", runId, sessions: [{ sessionId: sid, responses: { [qid]: { answer: "B" } } }],
+    });
+  });
+
   it("lets a losing tab resume from the committed state", async () => {
     const adapter = createMemoryAdapter();
     await initStore(adapter);
@@ -304,6 +404,30 @@ describe("P1 single active run across stale writers", () => {
     const stored = adapter.data as unknown as DB;
     expect(Object.values(stored.examRuns).filter((r) => r.status === "in_progress")).toHaveLength(1);
     expect(findActiveRun(getDB()!)?.id).toBe(committedRun);
+  });
+
+  it("commits an unrelated pending settings edit while dropping only the competing start", async () => {
+    const memory = createMemoryAdapter(dbWithExam() as unknown as Record<string, unknown>);
+    let rejectWrite = false;
+    await initStore({
+      load: () => memory.load(),
+      update: (change) => rejectWrite ? Promise.reject(new Error("write rejected")) : memory.update(change),
+    });
+    rejectWrite = true;
+    mutate((d) => ({ ...d, settings: { ...d.settings, dailyStudyMinutes: 42 } }));
+    expect(await flush()).toBe(false);
+    const winner = startExamRun(memory.data as unknown as DB, { examId: DEMO_EXAM_ID, scope: "full", mode: "untimed", now: T0 });
+    await memory.update(() => ({ db: winner.db, keys: ["examRuns", "sessions"] }));
+    const loser = startExamRun(getDB()!, { examId: DEMO_EXAM_ID, scope: "math", mode: "untimed", now: T0 });
+    mutate(() => loser.db);
+    rejectWrite = false;
+    expect(await flush()).toBe(false);
+    const saved = (await memory.load()).data as unknown as DB;
+    expect(Object.keys(saved.examRuns)).toEqual([winner.runId]);
+    expect(Object.keys(saved.sessions)).toEqual([moduleSessionId(winner.runId, "rw1")]);
+    expect(saved.settings.dailyStudyMinutes).toBe(42);
+    expect(getDB()!.settings.dailyStudyMinutes).toBe(42);
+    expect(findActiveRun(getDB()!)?.id).toBe(winner.runId);
   });
 });
 

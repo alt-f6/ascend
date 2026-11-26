@@ -121,13 +121,14 @@ export interface RunDiagnostics {
  */
 export function runDiagnostics(db: DB, run: ExamRun): RunDiagnostics {
   const rows = runRows(db, run);
+  const attempted = rows.filter((r) => r.a !== undefined);
   const scored: Tally = { n: 0, correct: 0 };
   const pretest: Tally = { n: 0, correct: 0 };
   const byDomain: Record<string, Tally> = {};
   const bySkill: Record<string, Tally> = {};
   const byDifficulty: Record<Difficulty, Tally> = { easy: { n: 0, correct: 0 }, medium: { n: 0, correct: 0 }, hard: { n: 0, correct: 0 } };
   let invalidated = 0;
-  for (const row of rows) {
+  for (const row of attempted) {
     if (row.q.invalidated) {
       invalidated++;
       continue;
@@ -147,7 +148,7 @@ export function runDiagnostics(db: DB, run: ExamRun): RunDiagnostics {
   }
   const modules: ModuleResult[] = runSessions(db, run).map(({ stage, session }) => {
     const slot = run.modules[stage]!.slot;
-    const mine = rows.filter((r) => r.stage === stage && !r.q.invalidated);
+    const mine = attempted.filter((r) => r.stage === stage && !r.q.invalidated);
     const tally = (pre: boolean): Tally => {
       const xs = mine.filter((r) => r.pretest === pre);
       return { n: xs.length, correct: xs.filter((r) => r.a && attemptCorrectness(r.a) === true).length };
@@ -164,7 +165,7 @@ export function runDiagnostics(db: DB, run: ExamRun): RunDiagnostics {
       autoSubmitted: Boolean(session.autoSubmitted),
     };
   });
-  const slowest = [...rows].filter((r) => !r.q.invalidated).sort((a, b) => (b.a?.timeMs ?? 0) - (a.a?.timeMs ?? 0)).slice(0, 5);
+  const slowest = attempted.filter((r) => !r.q.invalidated).sort((a, b) => (b.a?.timeMs ?? 0) - (a.a?.timeMs ?? 0)).slice(0, 5);
   const weakSkills = Object.entries(bySkill)
     .filter(([, t]) => t.n >= 2 && t.correct / t.n < 0.75)
     .sort((a, b) => a[1].correct / a[1].n - b[1].correct / b[1].n || b[1].n - a[1].n)

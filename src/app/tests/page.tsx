@@ -44,9 +44,10 @@ function StartDialog({ exam, onClose }: { exam: AdaptiveExam; onClose: () => voi
       return;
     }
     if (!runId) return;
-    // Navigate in the same tick so the exam gate never flashes on this page.
-    router.push(`/tests/run/${runId}`);
-    if (await flush()) return;
+    if (await flush()) {
+      router.push(`/tests/run/${runId}`);
+      return;
+    }
     // A competing start from another tab won inside the write transaction: open that run.
     const current = getDB();
     const committed = current ? findActiveRun(current) : undefined;

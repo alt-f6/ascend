@@ -321,11 +321,12 @@ export function createBackup(db: DB): string {
  * only that test's responses and timing: never question content or answer keys, which would
  * unseal modules the student has not opened.
  */
-export function recoveryExport(db: DB): string {
-  const run = findActiveRun(db);
+export function recoveryExport(db: DB, saved?: DB): string {
+  const run = findActiveRun(db) ?? (saved && findActiveRun(saved));
   if (!run) return createBackup(db);
-  const sessions = Object.entries(run.modules).flatMap(([stage, ref]) => {
-    const s = db.sessions[ref!.sessionId];
+  const modules = db.examRuns[run.id]?.modules ?? run.modules;
+  const sessions = Object.entries(modules).flatMap(([stage, ref]) => {
+    const s = db.sessions[ref!.sessionId] ?? saved?.sessions[ref!.sessionId];
     return s ? [{ stage, sessionId: s.id, status: s.status, startedAt: s.startedAt, deadlineAt: s.deadlineAt, elapsedMs: s.elapsedMs, currentIndex: s.currentIndex, responses: s.responses }] : [];
   });
   return JSON.stringify({ app: BACKUP_APP_ID, kind: "ascend.unsavedResponses", exportedAt: new Date().toISOString(), runId: run.id, examId: run.examId, sessions }, null, 2);

@@ -2,12 +2,12 @@
 
 import { useEffect } from "react";
 import { usePathname } from "next/navigation";
+import { toast } from "sonner";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { discardUnsaved, flush, getDB, initStore, mutate, useDB, useLoadError, useSaveError } from "@/lib/store";
+import { discardUnsaved, flush, getRecoveryDownload, initStore, mutate, useDB, useLoadError, useSavedActiveRun, useSaveError } from "@/lib/store";
 import { findActiveRun, nextBreakDeadline, reconcileTimers } from "@/lib/exam-run";
-import { recoveryExport } from "@/lib/db";
 import { downloadText } from "@/lib/actions";
 import { AppShell } from "./app-shell";
 import { ExamGate, isGated } from "./exam-gate";
@@ -20,13 +20,14 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const db = useDB();
   const error = useLoadError();
   const saveError = useSaveError();
+  const savedRun = useSavedActiveRun();
   const pathname = usePathname();
 
   useEffect(() => {
     void initStore();
   }, []);
 
-  const activeRun = db ? findActiveRun(db) : undefined;
+  const activeRun = (db && findActiveRun(db)) || savedRun;
   const gated = isGated(activeRun, pathname);
   const practice = isPracticeRoute(pathname);
   const theme = db ? (practice ? db.settings.practiceTheme : db.settings.theme) : "dark";
@@ -76,8 +77,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
           <span>Changes are unsaved. {saveError}</span>
           <Button size="sm" variant="outline" onClick={() => void flush()}>Retry save</Button>
           <Button size="sm" variant="outline" onClick={() => {
-            const current = getDB();
-            if (current) downloadText(findActiveRun(current) ? "ascend-unsaved-responses.json" : "ascend-unsaved-backup.json", recoveryExport(current));
+            void getRecoveryDownload()
+              .then(({ name, text }) => downloadText(name, text))
+              .catch((e: Error) => toast.error(e.message));
           }}>{activeRun ? "Download unsaved answers" : "Download unsaved backup"}</Button>
           <Button size="sm" variant="outline" onClick={() => void discardUnsaved()} title="Discard this tab's unsaved changes and continue from the saved state">
             Reload saved state

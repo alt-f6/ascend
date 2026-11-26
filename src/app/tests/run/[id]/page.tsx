@@ -23,7 +23,7 @@ import { markEnteringRun } from "@/components/exam-gate";
 import { cn } from "@/lib/utils";
 import { flush, getDB, mutate, useDB, useSaveError } from "@/lib/store";
 import { goTo, isTimeUp, remainingMs, tick, updateResponse } from "@/lib/session";
-import { beginNextModule, endBreak, runPosition, submitExamModule } from "@/lib/exam-run";
+import { beginNextModule, endBreak, expiryObservedWhilePresent, runPosition, submitExamModule } from "@/lib/exam-run";
 import { EXAM_BLUEPRINT, STAGE_INFO } from "@/lib/exam";
 import { formatClock } from "@/lib/ids";
 import type { ExamRun, ExamStage, QuestionResponse, Session } from "@/lib/types";
@@ -231,37 +231,54 @@ function ModuleView({ run, stage, session }: { run: ExamRun; stage: ExamStage; s
   );
 
   useEffect(() => {
+    const isPresent = () => document.visibilityState === "visible" && document.hasFocus();
     let last = performance.now();
-    let active = document.visibilityState === "visible" && document.hasFocus();
+    let active = isPresent();
     const sample = () => {
       const t = performance.now();
       const delta = t - last;
       last = t;
       if (active) patchSession((s) => tick(s, delta));
     };
-    const check = () => {
+    const check = (continuous: boolean) => {
+      const gap = performance.now() - last;
       sample();
       const s = getDB()?.sessions[sid];
-      // A hidden player is not a present student: submit the expired module only and let the
-      // next module wait on the ready screen.
-      if (s && s.status === "in_progress" && isTimeUp(s)) void submit(true, document.visibilityState === "visible");
+      const now = Date.now();
+      if (s && s.deadlineAt !== null && isTimeUp(s, now)) {
+        // A missed deadline can first be observed after the document becomes visible again.
+        const beginNext = expiryObservedWhilePresent(s.deadlineAt, now, continuous && active && isPresent(), gap);
+        void submit(true, beginNext);
+      }
     };
-    const onVisibility = () => {
-      check();
-      active = document.visibilityState === "visible" && document.hasFocus();
+    const onPresenceChange = () => {
+      check(false);
+      active = isPresent();
+    };
+    const suspend = () => {
+      check(false);
+      active = false;
     };
     sampleTime.current = sample;
-    const interval = setInterval(check, 1000);
-    window.addEventListener("focus", onVisibility);
-    window.addEventListener("blur", onVisibility);
-    document.addEventListener("visibilitychange", onVisibility);
-    check();
+    const interval = setInterval(() => check(true), 1000);
+    window.addEventListener("focus", onPresenceChange);
+    window.addEventListener("blur", onPresenceChange);
+    window.addEventListener("pagehide", suspend);
+    window.addEventListener("pageshow", onPresenceChange);
+    document.addEventListener("visibilitychange", onPresenceChange);
+    document.addEventListener("freeze", suspend);
+    document.addEventListener("resume", onPresenceChange);
+    check(false);
     return () => {
       sampleTime.current = null;
       clearInterval(interval);
-      window.removeEventListener("focus", onVisibility);
-      window.removeEventListener("blur", onVisibility);
-      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onPresenceChange);
+      window.removeEventListener("blur", onPresenceChange);
+      window.removeEventListener("pagehide", suspend);
+      window.removeEventListener("pageshow", onPresenceChange);
+      document.removeEventListener("visibilitychange", onPresenceChange);
+      document.removeEventListener("freeze", suspend);
+      document.removeEventListener("resume", onPresenceChange);
     };
   }, [sid, patchSession, submit]);
 
