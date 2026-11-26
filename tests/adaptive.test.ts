@@ -12,13 +12,23 @@ import {
   submitExamModule,
 } from "@/lib/exam-run";
 import { routeSection } from "@/lib/routing";
-import { scoreSection, totalScore } from "@/lib/scoring";
-import { scoreRun, runDiagnostics, buildExamRunReport } from "@/lib/exam-report";
+import { scoreSection as scoreSectionRaw, totalScore, type SectionEstimate, type SectionScore } from "@/lib/scoring";
+import { scoreRun as scoreRunRaw, runDiagnostics, buildExamRunReport } from "@/lib/exam-report";
 import { eap, mle, probability } from "@/lib/irt";
 import { attemptId, correctAnswerKey, invalidateQuestion, remainingMs, updateResponse } from "@/lib/session";
 import { buildTutorReport, applyTutorReview } from "@/lib/tutor";
 import type { DB, ExamRun } from "@/lib/types";
 import { all, answerActive, at, dbWithExam, DEMO_EXAM_ID, rightAnswer, T0 } from "./adaptive-helpers";
+
+function estimate(s: SectionScore | undefined): SectionEstimate {
+  if (s?.status !== "estimated") throw new Error("expected an estimate");
+  return s;
+}
+const scoreSection = (input: Parameters<typeof scoreSectionRaw>[0]) => estimate(scoreSectionRaw(input));
+function scoreRun(db: DB, run: ExamRun, opts?: { original?: boolean }) {
+  const s = scoreRunRaw(db, run, opts);
+  return s && { ...s, sections: { rw: s.sections.rw && estimate(s.sections.rw), math: s.sections.math && estimate(s.sections.math) } };
+}
 
 function start(db: DB, scope: "full" | "rw" | "math" = "full", mode: "strict" | "untimed" = "strict", now = T0) {
   return startExamRun(db, { examId: DEMO_EXAM_ID, scope, mode, now });
@@ -314,7 +324,7 @@ describe("examination state machine", () => {
     const run = abandoned.examRuns[runId];
     expect(run).toMatchObject({ status: "completed", abandonedAt: at(4).toISOString() });
     expect(abandoned.sessions[moduleSessionId(runId, "rw1")].status).toBe("submitted");
-    expect(scoreRun(abandoned, run)).toBeNull();
+    expect(scoreRunRaw(abandoned, run)).toBeNull();
     const incomplete = dbWithExam();
     const exam = incomplete.adaptiveExams[DEMO_EXAM_ID];
     const { "math2-higher": _drop, ...modules } = exam.modules;

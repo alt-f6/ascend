@@ -49,28 +49,28 @@ export function scoreRun(db: DB, run: ExamRun, opts: { original?: boolean } = {}
   if (run.status !== "completed" || run.abandonedAt) return null;
   const exam = db.adaptiveExams[run.examId];
   if (!exam) return null;
-  const completedAt = run.completedAt ?? run.createdAt;
-  const questions = opts.original
-    ? Object.fromEntries(Object.entries(db.questions).map(([id, q]) => {
-      if (!q.invalidated || q.invalidated.at <= completedAt) return [id, q];
-      const { invalidated: _drop, ...rest } = q;
-      void _drop;
-      return [id, rest];
-    }))
-    : db.questions;
-  const grades: Record<string, boolean | null> = {};
-  for (const row of runRows(db, run)) {
-    const a = row.a;
-    if (!a) continue;
-    grades[row.q.id] = opts.original ? (a.skipped ? false : a.originalCorrect !== undefined ? a.originalCorrect : a.correct) : attemptCorrectness(a);
-  }
+  const snapshot = opts.original ? run.completionInputs : undefined;
+  if (opts.original && !snapshot) return null;
+  // The original estimate uses the grades and exclusions captured at completion; later
+  // invalidations and restorations (which delete invalidation metadata) cannot change it.
+  const strip = (q: Question): Question => {
+    if (!q.invalidated) return q;
+    const { invalidated: _drop, ...rest } = q;
+    void _drop;
+    return rest;
+  };
+  const questions = snapshot ? Object.fromEntries(Object.entries(db.questions).map(([id, q]) => [id, strip(q)])) : db.questions;
+  const excluded = snapshot ? new Set(snapshot.excluded) : undefined;
+  const grades: Record<string, boolean | null> = snapshot ? snapshot.grades : {};
+  if (!snapshot) for (const row of runRows(db, run)) if (row.a) grades[row.q.id] = attemptCorrectness(row.a);
   const sections: RunScore["sections"] = {};
   for (const section of sectionsFor(run.scope)) {
     const route = run.routing[section];
     if (!route) return null;
-    sections[section] = scoreSection({ exam, section, branch: route.branch, questions, grades, configVersion: run.scoringVersion });
+    sections[section] = scoreSection({ exam, section, branch: route.branch, questions, grades, excluded, configVersion: run.scoringVersion });
   }
-  const total = sections.rw && sections.math ? totalScore(sections.rw, sections.math) : null;
+  // A total needs a usable estimate in both sections.
+  const total = sections.rw?.status === "estimated" && sections.math?.status === "estimated" ? totalScore(sections.rw, sections.math) : null;
   return { label: SCORE_LABEL, sections, total };
 }
 
@@ -185,7 +185,9 @@ export function buildExamRunReport(db: DB, runId: string): string {
   if (score) {
     L.push(`${SCORE_LABEL}. This is not an official or validated SAT score.`);
     for (const s of Object.values(score.sections))
-      L.push(`- ${SECTION_NAMES[s!.section]}: ${s!.scaled} (range ${s!.range[0]}–${s!.range[1]}), ${s!.operationalCorrect}/${s!.operationalTotal} scored questions correct, module 2 route: ${s!.branch} difficulty`);
+      L.push(s!.status === "estimated"
+        ? `- ${SECTION_NAMES[s!.section]}: ${s!.scaled} (range ${s!.range[0]}–${s!.range[1]}), ${s!.operationalCorrect}/${s!.operationalTotal} scored questions correct, module 2 route: ${s!.branch} difficulty`
+        : `- ${SECTION_NAMES[s!.section]}: no estimate (${s!.reason}) Module 2 route: ${s!.branch} difficulty`);
     if (score.total) L.push(`- Total: ${score.total.scaled} (range ${score.total.range[0]}–${score.total.range[1]})`);
   }
   for (const it of run.irregularities) L.push(`Timing note: ${it.detail}`);
@@ -232,8 +234,8 @@ export function simulatedResults(db: DB): SimulatedResult[] {
         scope: run.scope,
         mode: run.mode,
         total: s.total?.scaled ?? null,
-        rw: s.sections.rw?.scaled ?? null,
-        math: s.sections.math?.scaled ?? null,
+        rw: s.sections.rw?.status === "estimated" ? s.sections.rw.scaled : null,
+        math: s.sections.math?.status === "estimated" ? s.sections.math.scaled : null,
         irregular: run.mode !== "strict" || run.irregularities.some((i) => i.kind !== "auto_submitted"),
       }];
     })
@@ -246,9 +248,13 @@ export function simulatedResults(db: DB): SimulatedResult[] {
  * aggregate scores alone cannot calibrate items. One student's runs are far too few by themselves.
  */
 export function responseMatrixCsv(db: DB): string {
+  // Numbers and booleans stay typed. Text a spreadsheet would read as a formula (leading
+  // = + - @ tab or CR) is prefixed with an apostrophe.
   const cell = (v: unknown) => {
-    const s = v === null || v === undefined ? "" : String(v);
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    if (typeof v === "number" || typeof v === "boolean") return String(v);
+    let s = v === null || v === undefined ? "" : String(v);
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const header = ["run_id", "exam_id", "scope", "mode", "completed_at", "stage", "slot", "position", "question_id", "pretest",
     "section", "domain", "skill", "difficulty", "type", "answer", "correct", "skipped", "time_ms", "irt_a", "irt_b", "irt_c", "irt_source", "invalidated", "source_type"];

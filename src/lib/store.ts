@@ -148,6 +148,9 @@ async function savePending(): Promise<boolean> {
         if (!latest.data || latest.generation !== generation || latest.data.schemaVersion !== DB_SCHEMA_VERSION)
           throw new Error("The saved database was replaced or updated by another version of Ascend.");
         const db = latest.revision === baselineRevision ? after : mergeChanges(before, after, migrate(latest.data), keys);
+        // Checked inside the write transaction: two tabs starting from the same snapshot each
+        // pass their local guard, and record-level merging would otherwise keep both runs.
+        if (Object.values(db.examRuns).filter((r) => r.status === "in_progress").length > 1) throw new ActiveRunConflict();
         return keys.length ? { db, keys } : null;
       });
       const committed = snapshot.data as unknown as DB;
@@ -160,10 +163,39 @@ async function savePending(): Promise<boolean> {
     }
     return true;
   } catch (e) {
+    if (e instanceof ActiveRunConflict && adapter) {
+      // The competing start already committed: drop this tab's start and open the committed state.
+      try {
+        const latest = await adapter.load();
+        if (latest.data) {
+          saveError = null;
+          accept(latest, migrate(latest.data));
+          return false;
+        }
+      } catch {
+        // Fall through and surface the conflict.
+      }
+    }
     saveError = (e as Error).message || "Could not save to IndexedDB.";
     emit();
     return false;
   }
+}
+
+class ActiveRunConflict extends Error {
+  constructor() {
+    super("Another tab already started a practice test.");
+  }
+}
+
+/** Abandon unsaved local changes and continue from the committed database (after a save conflict). */
+export async function discardUnsaved(): Promise<void> {
+  if (!adapter || replacing) return;
+  if (saving) await saving;
+  const latest = await adapter.load();
+  if (!latest.data) return;
+  saveError = null;
+  accept(latest, migrate(latest.data));
 }
 
 export function flush(): Promise<boolean> {

@@ -1,7 +1,7 @@
-import { availableScopes, BREAK_MINUTES, EXAM_BLUEPRINT, slotsFor, STAGE_INFO, stageLabel, stepsFor } from "./exam";
+import { availableScopes, BREAK_MINUTES, EXAM_BLUEPRINT, SLOT_INFO, slotsFor, STAGE_INFO, stageLabel, stepsFor } from "./exam";
 import { uid } from "./ids";
-import { CURRENT_ROUTING_VERSION, routeSection } from "./routing";
-import { CURRENT_SCORING_VERSION } from "./scoring";
+import { CURRENT_ROUTING_VERSION, ROUTING_CONFIGS, routeSection } from "./routing";
+import { CURRENT_SCORING_VERSION, SCORING_CONFIGS } from "./scoring";
 import { attemptCorrectness, attemptId, createSession, submitExpiredSessions, submitSession } from "./session";
 import type { DB, ExamRun, ExamRunMode, ExamScope, ExamStage, ExamStep, ModuleSlotId, Session } from "./types";
 
@@ -117,9 +117,25 @@ export function advanceRun(db: DB, runId: string, now = new Date()): DB {
   }
   if (finished) {
     const last = [...run.steps].reverse().find((x): x is ExamStage => x !== "break");
-    run = { ...run, status: "completed", completedAt: (last && sessionOf(db, run, last)?.submittedAt) ?? at };
+    run = { ...run, status: "completed", completedAt: (last && sessionOf(db, run, last)?.submittedAt) ?? at, completionInputs: completionInputs(db, run) };
   }
   return run === original ? db : withRun(db, run);
+}
+
+/** Grades and exclusions of every administered question at the moment the run completes. */
+function completionInputs(db: DB, run: ExamRun): NonNullable<ExamRun["completionInputs"]> {
+  const grades: Record<string, boolean | null> = {};
+  const excluded: string[] = [];
+  for (const step of run.steps) {
+    if (step === "break") continue;
+    const s = sessionOf(db, run, step);
+    for (const qid of s?.questionIds ?? []) {
+      const a = db.attempts[attemptId(s!.id, qid)];
+      grades[qid] = a ? attemptCorrectness(a) : null;
+      if (db.questions[qid]?.invalidated) excluded.push(qid);
+    }
+  }
+  return { grades, excluded };
 }
 
 function moduleQuestions(db: DB, run: ExamRun, stage: ExamStage): { slot: ModuleSlotId; questionIds: string[] } {
@@ -218,7 +234,7 @@ export function startExamRun(db: DB, params: { examId: string; scope: ExamScope;
  * unless the break follows, begin the next module straight away. `stage` names the module the
  * caller is showing, so a duplicate or stale submission never submits the following module.
  */
-export function submitExamModule(db: DB, runId: string, opts: { stage: ExamStage; now?: Date; auto?: boolean }): DB {
+export function submitExamModule(db: DB, runId: string, opts: { stage: ExamStage; now?: Date; auto?: boolean; beginNext?: boolean }): DB {
   const now = opts.now ?? new Date();
   const run = db.examRuns[runId];
   if (!run) return db;
@@ -227,7 +243,8 @@ export function submitExamModule(db: DB, runId: string, opts: { stage: ExamStage
   const submitted = advanceRun(submitSession(db, pos.session.id, { now, auto: opts.auto }), runId, now);
   const after = submitted.examRuns[runId];
   const next = after ? runPosition(submitted, after) : null;
-  return next?.kind === "module" && !next.session ? beginNextModule(submitted, runId, now) : submitted;
+  // A player that is hidden or closed is not a present student: leave the next module waiting.
+  return next?.kind === "module" && !next.session && opts.beginNext !== false ? beginNextModule(submitted, runId, now) : submitted;
 }
 
 /**
@@ -245,15 +262,18 @@ export function endBreak(db: DB, runId: string, now = new Date()): DB {
 }
 
 /** Stop a test early. The active module is graded and kept; no score is reported. */
+/**
+ * Stop a test early. This is its own terminal transition: the run never passes through normal
+ * completion, so no estimate is produced even when the final module was in progress. Submitted
+ * modules are kept; in the active module only answered questions become attempts.
+ */
 export function abandonExamRun(db: DB, runId: string, now = new Date()): DB {
   const run = db.examRuns[runId];
   if (!run || run.status === "completed") return db;
   const pos = runPosition(db, run);
-  const graded = pos.kind === "module" && pos.session ? submitSession(db, pos.session.id, { now }) : db;
-  const advanced = advanceRun(graded, runId, now);
-  const latest = advanced.examRuns[runId];
-  if (latest.status === "completed") return advanced;
-  return withRun(advanced, { ...latest, status: "completed", completedAt: now.toISOString(), abandonedAt: now.toISOString() });
+  const graded = pos.kind === "module" && pos.session ? submitSession(db, pos.session.id, { now, answeredOnly: true }) : db;
+  const iso = now.toISOString();
+  return withRun(graded, { ...run, status: "completed", completedAt: iso, abandonedAt: iso });
 }
 
 export function advanceExamRuns(db: DB, now = new Date()): DB {
@@ -283,4 +303,74 @@ export function runSessions(db: DB, run: ExamRun): { stage: ExamStage; session: 
 export function isStepDone(db: DB, run: ExamRun, step: ExamStep): boolean {
   if (step === "break") return Boolean(run.break?.endedAt);
   return sessionOf(db, run, step)?.status === "submitted";
+}
+
+/**
+ * Structural validation of adaptive exams, runs and their module sessions, used before a backup
+ * replaces stored data. Returns readable problems; an empty list means the graph is consistent.
+ */
+export function validateAdaptiveGraph(db: DB): string[] {
+  const problems: string[] = [];
+  for (const exam of Object.values(db.adaptiveExams)) {
+    for (const [slot, m] of Object.entries(exam.modules)) {
+      const info = SLOT_INFO[slot as ModuleSlotId];
+      if (!m || !info || m.slot !== slot || m.section !== info.section || !exam.sections.includes(info.section))
+        problems.push(`Exam ${exam.id}: module slot ${slot} is inconsistent`);
+      else if (m.items.some((i) => !Object.hasOwn(db.questions, i.questionId)))
+        problems.push(`Exam ${exam.id}: module ${slot} references a missing question`);
+    }
+  }
+  const active = Object.values(db.examRuns).filter((r) => r.status === "in_progress");
+  if (active.length > 1) problems.push(`${active.length} practice tests are in progress; only one is allowed`);
+  for (const run of Object.values(db.examRuns)) {
+    const where = `Practice test ${run.id}`;
+    const exam = Object.hasOwn(db.adaptiveExams, run.examId) ? db.adaptiveExams[run.examId] : undefined;
+    if (!exam) {
+      problems.push(`${where}: exam ${run.examId} is missing`);
+      continue;
+    }
+    if (JSON.stringify(run.steps) !== JSON.stringify(stepsFor(run.scope))) problems.push(`${where}: steps do not match its scope`);
+    if (!ROUTING_CONFIGS[run.routingVersion]) problems.push(`${where}: unsupported routing version ${run.routingVersion}`);
+    if (!SCORING_CONFIGS[run.scoringVersion]) problems.push(`${where}: unsupported scoring version ${run.scoringVersion}`);
+    const completed = run.status === "completed";
+    if (completed !== Boolean(run.completedAt) || (run.abandonedAt && !completed)) problems.push(`${where}: inconsistent terminal state`);
+    if (run.break && !run.steps.includes("break")) problems.push(`${where}: has a break but its scope has none`);
+    let blocked = false;
+    for (const step of run.steps) {
+      if (step === "break") {
+        if (run.modules.math1 && !run.break?.endedAt) problems.push(`${where}: Math began before the break ended`);
+        blocked ||= !run.break?.endedAt;
+        continue;
+      }
+      const ref = run.modules[step];
+      if (!ref) {
+        blocked = true;
+        continue;
+      }
+      const s = Object.hasOwn(db.sessions, ref.sessionId) ? db.sessions[ref.sessionId] : undefined;
+      const { section, stage } = STAGE_INFO[step];
+      const info = SLOT_INFO[ref.slot];
+      const administered = exam.modules[ref.slot];
+      if (!s || s.examRunId !== run.id || s.examSlot !== ref.slot || s.kind !== "adaptive") {
+        problems.push(`${where}: ${step} does not link to its module session`);
+        continue;
+      }
+      if (!info || info.section !== section || info.stage !== stage || !administered
+        || JSON.stringify(s.questionIds) !== JSON.stringify(administered.items.map((i) => i.questionId)))
+        problems.push(`${where}: ${step} was administered from the wrong module`);
+      if (stage === 2 && info && run.routing[section]?.branch !== info.branch) problems.push(`${where}: ${step} does not follow the recorded route`);
+      if (blocked) problems.push(`${where}: ${step} began before an earlier step finished`);
+      if (s.status !== "submitted") {
+        if (completed && !run.abandonedAt) problems.push(`${where}: completed with an unsubmitted module`);
+        blocked = true;
+      }
+    }
+    if (completed && !run.abandonedAt && run.steps.some((x) => x !== "break" && !run.modules[x])) problems.push(`${where}: completed without every module`);
+  }
+  for (const s of Object.values(db.sessions)) {
+    if (s.examRunId === undefined) continue;
+    const run = Object.hasOwn(db.examRuns, s.examRunId) ? db.examRuns[s.examRunId] : undefined;
+    if (!run || !Object.values(run.modules).some((m) => m?.sessionId === s.id)) problems.push(`Session ${s.id} belongs to no practice test`);
+  }
+  return problems;
 }

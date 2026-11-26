@@ -136,7 +136,10 @@ export function operationalItems(m: ExamModule): ExamItem[] {
   return m.items.filter((i) => !i.pretest);
 }
 
-/** Questions imported as part of an adaptive exam stay out of practice pools so the exam is not spoiled. */
-export function isExamOnly(q: Pick<Question, "examIds">): boolean {
-  return Boolean(q.examIds?.length);
+/**
+ * Questions imported only as part of an adaptive exam stay out of practice pools so the exam is
+ * not spoiled. A question that also belongs to a practice set keeps that explicit membership.
+ */
+export function isExamOnly(q: Pick<Question, "examIds" | "setIds">): boolean {
+  return Boolean(q.examIds?.length) && q.setIds.length === 0;
 }

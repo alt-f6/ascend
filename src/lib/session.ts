@@ -175,7 +175,11 @@ export function recordMistakeOutcome(
  * Grade and persist a session. Idempotent: submitting an already submitted
  * session returns the database unchanged, and attempt ids are deterministic.
  */
-export function submitSession(db: DB, sessionId: string, opts: { now?: Date; auto?: boolean } = {}): DB {
+/**
+ * @param opts.answeredOnly record attempts only for questions with an answer (used when an adaptive
+ * test is abandoned: untouched questions are not evidence of anything).
+ */
+export function submitSession(db: DB, sessionId: string, opts: { now?: Date; auto?: boolean; answeredOnly?: boolean } = {}): DB {
   const s = db.sessions[sessionId];
   if (!s || s.status === "submitted") return db;
   const requestedAt = opts.now ?? new Date();
@@ -191,6 +195,7 @@ export function submitSession(db: DB, sessionId: string, opts: { now?: Date; aut
     const id = attemptId(s.id, qid);
     if (attempts[id]) continue;
     const r = s.responses[qid] ?? emptyResponse();
+    if (opts.answeredOnly && !r.answer?.trim()) continue;
     const g = gradeAnswer(q, r.answer);
     const prior = attemptsForQuestion(db, qid).some((a) => {
       const priorSet = db.sessions[a.sessionId]?.setId;

@@ -33,10 +33,35 @@ export function testInformation(theta: number, items: IrtParams[]): number {
   return items.reduce((sum, p) => sum + information(theta, p), 0);
 }
 
+/** Discriminations below this carry effectively no information on [−5, 5] and are rejected. */
+export const MIN_DISCRIMINATION = 0.1;
+
 export function isValidParams(p: Partial<IrtParams> | undefined): p is IrtParams {
   return Boolean(p)
     && Number.isFinite(p!.a) && Number.isFinite(p!.b) && Number.isFinite(p!.c)
-    && p!.a! > 0 && p!.a! <= 4 && Math.abs(p!.b!) <= 6 && p!.c! >= 0 && p!.c! < 0.5;
+    && p!.a! >= MIN_DISCRIMINATION && p!.a! <= 4 && Math.abs(p!.b!) <= 6 && p!.c! >= 0 && p!.c! < 0.5;
+}
+
+function softplus(x: number): number {
+  return Math.max(x, 0) + Math.log1p(Math.exp(-Math.abs(x)));
+}
+
+function logSigmoid(z: number): number {
+  return -softplus(-z);
+}
+
+/** log P(correct | θ) and log P(incorrect | θ), computed without forming 1 − P. */
+export function logProbabilities(theta: number, { a, b, c }: IrtParams): { correct: number; incorrect: number } {
+  const z = D * a * (theta - b);
+  const logOneMinusC = Math.log1p(-c);
+  const upper = logOneMinusC + logSigmoid(z);
+  let correct = upper;
+  if (c > 0) {
+    const lc = Math.log(c);
+    const hi = Math.max(lc, upper);
+    correct = hi + Math.log1p(Math.exp(-Math.abs(lc - upper)));
+  }
+  return { correct, incorrect: logOneMinusC + logSigmoid(-z) };
 }
 
 export type Prior = { kind: "normal"; mean: number; sd: number } | { kind: "uniform" };
@@ -66,8 +91,8 @@ function nodes({ min, max, points }: Quadrature): number[] {
 export function logLikelihood(theta: number, responses: ScoredResponse[]): number {
   let ll = 0;
   for (const r of responses) {
-    const P = Math.min(1 - 1e-12, Math.max(1e-12, probability(theta, r.params)));
-    ll += r.correct ? Math.log(P) : Math.log(1 - P);
+    const lp = logProbabilities(theta, r.params);
+    ll += r.correct ? lp.correct : lp.incorrect;
   }
   return ll;
 }
@@ -89,41 +114,64 @@ export function eap(responses: ScoredResponse[], prior: Prior, quad: Quadrature)
 
 export type MleResult =
   | { kind: "finite"; theta: number }
+  /** Mixed pattern whose likelihood is maximized at a bound of [−5, 5] (no interior maximum). */
+  | { kind: "boundary"; theta: number }
   | { kind: "all-correct"; theta: number }
-  | { kind: "all-incorrect"; theta: number };
+  | { kind: "all-incorrect"; theta: number }
+  /** The likelihood is numerically flat over [−5, 5]; no estimate is supported. */
+  | { kind: "uninformative"; theta: number };
+
+const GRID_POINTS = 1000;
+const FLAT_TOLERANCE = 1e-9;
 
 /**
- * Maximum likelihood estimate bounded to [THETA_MIN, THETA_MAX]. A coarse grid finds the
- * global maximum (3PL likelihoods can be multimodal), then Newton–Raphson refines it.
- * All-correct and all-incorrect patterns have no finite MLE and return the bound.
+ * Maximum likelihood estimate bounded to [THETA_MIN, THETA_MAX]. A 1,001-point grid locates the
+ * global maximum (3PL likelihoods can be multimodal); golden-section search then refines it
+ * within the neighbouring grid cells, which is safeguarded because it never leaves the bracket.
+ * All-correct and all-incorrect patterns have no finite MLE and return the bound; a maximum on
+ * the bound for a mixed pattern is reported as "boundary"; a flat likelihood as "uninformative".
  */
 export function mle(responses: ScoredResponse[]): MleResult {
-  if (responses.length === 0) return { kind: "finite", theta: 0 };
+  if (responses.length === 0) return { kind: "uninformative", theta: 0 };
   if (responses.every((r) => r.correct)) return { kind: "all-correct", theta: THETA_MAX };
   if (responses.every((r) => !r.correct)) return { kind: "all-incorrect", theta: THETA_MIN };
-  let best = THETA_MIN;
+  const step = (THETA_MAX - THETA_MIN) / GRID_POINTS;
+  let best = 0;
   let bestLl = -Infinity;
-  for (let i = 0; i <= 1000; i++) {
-    const t = THETA_MIN + (i * (THETA_MAX - THETA_MIN)) / 1000;
-    const ll = logLikelihood(t, responses);
+  let worstLl = Infinity;
+  for (let i = 0; i <= GRID_POINTS; i++) {
+    const ll = logLikelihood(THETA_MIN + i * step, responses);
     if (ll > bestLl) {
       bestLl = ll;
-      best = t;
+      best = i;
+    }
+    worstLl = Math.min(worstLl, ll);
+  }
+  if (!(bestLl - worstLl > FLAT_TOLERANCE)) return { kind: "uninformative", theta: 0 };
+  let lo = THETA_MIN + Math.max(0, best - 1) * step;
+  let hi = THETA_MIN + Math.min(GRID_POINTS, best + 1) * step;
+  const ratio = (Math.sqrt(5) - 1) / 2;
+  let x1 = hi - ratio * (hi - lo);
+  let x2 = lo + ratio * (hi - lo);
+  let f1 = logLikelihood(x1, responses);
+  let f2 = logLikelihood(x2, responses);
+  for (let iter = 0; iter < 80 && hi - lo > 1e-10; iter++) {
+    if (f1 < f2) {
+      lo = x1;
+      x1 = x2;
+      f1 = f2;
+      x2 = lo + ratio * (hi - lo);
+      f2 = logLikelihood(x2, responses);
+    } else {
+      hi = x2;
+      x2 = x1;
+      f2 = f1;
+      x1 = hi - ratio * (hi - lo);
+      f1 = logLikelihood(x1, responses);
     }
   }
-  let theta = best;
-  for (let iter = 0; iter < 30; iter++) {
-    const h = 1e-4;
-    const f0 = logLikelihood(theta, responses);
-    const d1 = (logLikelihood(theta + h, responses) - logLikelihood(theta - h, responses)) / (2 * h);
-    const d2 = (logLikelihood(theta + h, responses) - 2 * f0 + logLikelihood(theta - h, responses)) / (h * h);
-    if (!(d2 < 0)) break;
-    const next = Math.min(THETA_MAX, Math.max(THETA_MIN, theta - d1 / d2));
-    if (logLikelihood(next, responses) < f0 || Math.abs(next - theta) < 1e-7) {
-      if (logLikelihood(next, responses) >= f0) theta = next;
-      break;
-    }
-    theta = next;
-  }
+  const theta = (lo + hi) / 2;
+  if (best === 0 && logLikelihood(THETA_MIN, responses) >= logLikelihood(theta, responses)) return { kind: "boundary", theta: THETA_MIN };
+  if (best === GRID_POINTS && logLikelihood(THETA_MAX, responses) >= logLikelihood(theta, responses)) return { kind: "boundary", theta: THETA_MAX };
   return { kind: "finite", theta };
 }

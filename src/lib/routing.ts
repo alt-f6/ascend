@@ -35,6 +35,8 @@ export const ROUTING_CONFIGS: Record<string, RoutingConfig> = {
   },
 };
 export const CURRENT_ROUTING_VERSION = "ascend-routing-v1";
+/** Fixed branch used only when module 1 has no usable scored items. Flagged on the decision. */
+export const NO_EVIDENCE_BRANCH = "lower" as const;
 
 export interface RoutingResponse {
   questionId: string;
@@ -81,6 +83,10 @@ export function routeSection(params: {
     decidedAt: params.now.toISOString(),
   };
   const override: ExamRoutingOverride = exam.routing ?? { method: "theta-cut", thetaCut: config.thetaCut };
+  // With no usable module 1 evidence the estimate is just the prior. Record an explicit
+  // fallback instead of presenting the prior as an ability-based decision.
+  if (scored.length === 0)
+    return { ...base, method: override.method, ...(override.method === "theta-cut" ? { thetaCut: override.thetaCut } : {}), branch: NO_EVIDENCE_BRANCH, fallback: "no-evidence" };
   if (override.method === "theta-cut")
     return { ...base, method: "theta-cut", thetaCut: override.thetaCut, branch: est.theta >= override.thetaCut ? "higher" : "lower" };
   const info = (m: typeof lower) => testInformation(est.theta, operationalItems(m)

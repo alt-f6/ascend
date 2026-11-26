@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { graphSchema, tableSchema, vocabItemSchema } from "./schemas";
 import { ERROR_TYPES, type DB, type Settings } from "./types";
+import { findActiveRun, validateAdaptiveGraph } from "./exam-run";
 
 export const DB_SCHEMA_VERSION = 3;
 
@@ -288,13 +289,14 @@ const backupDataSchema = z.object({
       section, configVersion: str, method: z.enum(["max-information", "theta-cut"]), branch: z.enum(["lower", "higher"]),
       theta: finite, thetaSd: finite, operationalCorrect: nonnegative, operationalTotal: nonnegative,
       information: z.object({ lower: finite, higher: finite }).optional(), thetaCut: finite.optional(),
-      estimatedParamCount: nonnegative, decidedAt: timestamp,
+      estimatedParamCount: nonnegative, decidedAt: timestamp, fallback: z.literal("no-evidence").optional(),
     })),
     break: z.object({ startedAt: timestamp, deadlineAt: num.nullable(), endedAt: timestamp.optional() }).nullable(),
     irregularities: z.array(z.object({
       at: timestamp, kind: z.enum(["late_start", "break_overrun", "auto_submitted"]), step: z.union([examStage, z.literal("break")]), detail: str,
     })),
     routingVersion: str, scoringVersion: str, createdAt: timestamp, completedAt: timestamp.optional(), abandonedAt: timestamp.optional(),
+    completionInputs: z.object({ grades: z.record(str, bool.nullable()), excluded: strs }).optional(),
   })),
 });
 
@@ -312,6 +314,21 @@ export const backupSchema = z.object({
 
 export function createBackup(db: DB): string {
   return JSON.stringify({ app: BACKUP_APP_ID, backupVersion: 1, exportedAt: new Date().toISOString(), data: db }, null, 2);
+}
+
+/**
+ * Download offered when changes cannot be saved. While a practice test is in progress it holds
+ * only that test's responses and timing: never question content or answer keys, which would
+ * unseal modules the student has not opened.
+ */
+export function recoveryExport(db: DB): string {
+  const run = findActiveRun(db);
+  if (!run) return createBackup(db);
+  const sessions = Object.entries(run.modules).flatMap(([stage, ref]) => {
+    const s = db.sessions[ref!.sessionId];
+    return s ? [{ stage, sessionId: s.id, status: s.status, startedAt: s.startedAt, deadlineAt: s.deadlineAt, elapsedMs: s.elapsedMs, currentIndex: s.currentIndex, responses: s.responses }] : [];
+  });
+  return JSON.stringify({ app: BACKUP_APP_ID, kind: "ascend.unsavedResponses", exportedAt: new Date().toISOString(), runId: run.id, examId: run.examId, sessions }, null, 2);
 }
 
 export type RestoreResult = { ok: true; db: DB; summary: Record<string, number> } | { ok: false; error: string };
@@ -344,6 +361,8 @@ export function parseBackup(json: string): RestoreResult {
       if (a.id !== `${a.sessionId}:${a.questionId}` || s?.status !== "submitted" || !s.questionIds.includes(a.questionId) || !Object.hasOwn(db.questions, a.questionId))
         return { ok: false, error: `Attempt ${a.id} does not match a submitted session and question` };
     }
+    const graph = validateAdaptiveGraph(db);
+    if (graph.length) return { ok: false, error: `Inconsistent practice test data: ${graph[0]}` };
     const summary: Record<string, number> = {};
     for (const k of COLLECTIONS) if (k !== "settings") summary[k] = Object.keys(db[k]).length;
     return { ok: true, db, summary };

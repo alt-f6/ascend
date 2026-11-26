@@ -5,9 +5,9 @@ import { usePathname } from "next/navigation";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { flush, getDB, initStore, mutate, useDB, useLoadError, useSaveError } from "@/lib/store";
+import { discardUnsaved, flush, getDB, initStore, mutate, useDB, useLoadError, useSaveError } from "@/lib/store";
 import { findActiveRun, nextBreakDeadline, reconcileTimers } from "@/lib/exam-run";
-import { createBackup } from "@/lib/db";
+import { recoveryExport } from "@/lib/db";
 import { downloadText } from "@/lib/actions";
 import { AppShell } from "./app-shell";
 import { ExamGate, isGated } from "./exam-gate";
@@ -77,8 +77,11 @@ export function Providers({ children }: { children: React.ReactNode }) {
           <Button size="sm" variant="outline" onClick={() => void flush()}>Retry save</Button>
           <Button size="sm" variant="outline" onClick={() => {
             const current = getDB();
-            if (current) downloadText("ascend-unsaved-backup.json", createBackup(current));
-          }}>Download unsaved backup</Button>
+            if (current) downloadText(findActiveRun(current) ? "ascend-unsaved-responses.json" : "ascend-unsaved-backup.json", recoveryExport(current));
+          }}>{activeRun ? "Download unsaved answers" : "Download unsaved backup"}</Button>
+          <Button size="sm" variant="outline" onClick={() => void discardUnsaved()} title="Discard this tab's unsaved changes and continue from the saved state">
+            Reload saved state
+          </Button>
         </div>
       )}
       <Toaster theme={theme} position="bottom-right" />

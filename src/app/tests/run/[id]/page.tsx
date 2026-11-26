@@ -21,7 +21,7 @@ import { OptionRow, SprInput, Stimulus, type OptionState } from "@/components/qu
 import { Chip } from "@/components/bits";
 import { markEnteringRun } from "@/components/exam-gate";
 import { cn } from "@/lib/utils";
-import { flush, getDB, mutate, useDB } from "@/lib/store";
+import { flush, getDB, mutate, useDB, useSaveError } from "@/lib/store";
 import { goTo, isTimeUp, remainingMs, tick, updateResponse } from "@/lib/session";
 import { beginNextModule, endBreak, runPosition, submitExamModule } from "@/lib/exam-run";
 import { EXAM_BLUEPRINT, STAGE_INFO } from "@/lib/exam";
@@ -62,9 +62,12 @@ export default function TestPlayer() {
   // Arrived: the start-navigation exemption no longer applies.
   useEffect(() => markEnteringRun(null), []);
 
+  // Re-runs when a failed save is retried successfully (saveError clears), so the student is
+  // never left on "Finishing" once completion is durable.
+  const saveError = useSaveError();
   useEffect(() => {
-    if (complete) void flush().then((ok) => ok && router.replace(`/tests/results/${id}`));
-  }, [complete, id, router]);
+    if (complete && !saveError) void flush().then((ok) => ok && router.replace(`/tests/results/${id}`));
+  }, [complete, saveError, id, router]);
 
   if (!run || !pos) {
     return (
@@ -74,7 +77,14 @@ export default function TestPlayer() {
       </div>
     );
   }
-  if (pos.kind === "complete") return <Centered>Finishing your test…</Centered>;
+  if (pos.kind === "complete") {
+    return (
+      <Centered>
+        {saveError ? "Your test is finished but not saved yet. Use Retry save above." : "Finishing your test…"}
+        {!saveError && <Button asChild variant="outline" size="sm"><Link href={`/tests/results/${id}`}>View results</Link></Button>}
+      </Centered>
+    );
+  }
   if (pos.kind === "break") return <BreakScreen run={run} />;
   if (!pos.session) return <ReadyScreen run={run} stage={pos.stage} />;
   return <ModuleView key={pos.session.id} run={run} stage={pos.stage} session={pos.session} />;
@@ -210,11 +220,11 @@ function ModuleView({ run, stage, session }: { run: ExamRun; stage: ExamStage; s
   );
 
   const submit = useCallback(
-    async (auto = false) => {
+    async (auto = false, beginNext = true) => {
       if (submittingRef.current) return;
       sampleTime.current?.();
       submittingRef.current = true;
-      mutate((d) => submitExamModule(d, run.id, { stage, auto }));
+      mutate((d) => submitExamModule(d, run.id, { stage, auto, beginNext }));
       if (!(await flush())) submittingRef.current = false;
     },
     [run.id, stage],
@@ -232,7 +242,9 @@ function ModuleView({ run, stage, session }: { run: ExamRun; stage: ExamStage; s
     const check = () => {
       sample();
       const s = getDB()?.sessions[sid];
-      if (s && s.status === "in_progress" && isTimeUp(s)) void submit(true);
+      // A hidden player is not a present student: submit the expired module only and let the
+      // next module wait on the ready screen.
+      if (s && s.status === "in_progress" && isTimeUp(s)) void submit(true, document.visibilityState === "visible");
     };
     const onVisibility = () => {
       check();

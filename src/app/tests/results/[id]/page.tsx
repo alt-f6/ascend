@@ -19,6 +19,15 @@ import { DOMAINS, SECTION_NAMES, skillLabel } from "@/lib/taxonomy";
 import type { SectionScore } from "@/lib/scoring";
 
 function ScoreCard({ s, title }: { s: SectionScore; title: string }) {
+  if (s.status === "insufficient") {
+    return (
+      <div className="rounded-lg border border-border bg-card px-4 py-3">
+        <div className="text-xs text-muted-foreground">{title}</div>
+        <div className="mt-1 text-xl font-semibold tracking-tight text-muted-foreground">No estimate</div>
+        <div className="mt-0.5 text-xs text-muted-foreground">{s.reason}</div>
+      </div>
+    );
+  }
   return (
     <div className="rounded-lg border border-border bg-card px-4 py-3">
       <div className="text-xs text-muted-foreground">{title}</div>
@@ -53,7 +62,8 @@ export default function ExamResults() {
   const d = runDiagnostics(db, run);
   const sample = exam?.sourceType === "sample";
   const config = SCORING_CONFIGS[run.scoringVersion];
-  const estimated = score ? Object.values(score.sections).reduce((n, s) => n + s!.estimatedParamCount, 0) : 0;
+  const estimated = score ? Object.values(score.sections).reduce((n, s) => n + (s!.status === "estimated" ? s!.estimatedParamCount : 0), 0) : 0;
+  const pretestCount = d.rows.filter((r) => r.pretest).length;
   const wrongIds = d.rows.filter((r) => !r.q.invalidated && r.a && attemptCorrectness(r.a) === false).map((r) => r.q.id);
 
   const copyReport = async () => {
@@ -107,13 +117,13 @@ export default function ExamResults() {
           {changed && original && (
             <p className="mt-3 text-xs text-muted-foreground">
               Recalculated after answer-key corrections, regrades or invalidations. Estimate at completion:{" "}
-              {original.total ? `${original.total.scaled} total` : Object.values(original.sections).map((s) => `${SECTION_NAMES[s!.section]} ${s!.scaled}`).join(", ")}.
+              {original.total ? `${original.total.scaled} total` : Object.values(original.sections).map((s) => `${SECTION_NAMES[s!.section]} ${s!.status === "estimated" ? s!.scaled : "no estimate"}`).join(", ")}.
             </p>
           )}
           <details className="mt-3 text-xs text-muted-foreground">
             <summary className="cursor-pointer select-none"><Info className="mr-1 inline size-3.5" />How this estimate is calculated</summary>
             <ul className="mt-2 list-disc space-y-1 pl-5">
-              <li>Ability is the maximum-likelihood estimate (pattern scoring, as described in the Digital SAT technical manual) from every scored question in both modules, under a 3PL model. The 8 unscored pretest questions and any invalidated questions are excluded. Wrong answers and omissions score the same: there is no guessing penalty.</li>
+              <li>Ability is the maximum-likelihood estimate (pattern scoring, as described in the Digital SAT technical manual) from every scored question in both modules, under a 3PL model. The {pretestCount} unscored pretest questions and any invalidated questions are excluded; a section needs enough usable scored questions to be estimated. Wrong answers and omissions score the same: there is no guessing penalty.</li>
               <li>{estimated > 0 ? `${estimated} of the scored items use parameters estimated from their difficulty label` : "Item parameters come from the package"}, not College Board calibration. College Board&apos;s θ-to-score tables are unpublished; this simulation maps θ linearly onto each section&apos;s published score distribution (Class of 2025: R&W mean {config?.scale.rw.mean}, SD {config?.scale.rw.sd}; Math mean {config?.scale.math.mean}, SD {config?.scale.math.sd}), rounded to 10. All correct converts to 800 and none correct to 200.</li>
               <li>The range is ±1 conditional standard error (1/√information at your estimate) under the same model. It ignores uncertainty in the item parameters and is not a validated confidence interval.</li>
               <li>Model version {run.scoringVersion}; routing {run.routingVersion}. Results are reproducible from your stored answers.</li>
@@ -143,7 +153,7 @@ export default function ExamResults() {
                       <ArrowRight className="size-3.5" />
                       <Chip tone={r.branch === "higher" ? "brand" : undefined}>Module 2 · {r.branch} difficulty</Chip>
                       <span className="w-full">
-                        Provisional θ {r.theta.toFixed(2)} (EAP) {r.method === "theta-cut" ? `vs routing point ${r.thetaCut?.toFixed(2)}` : `· information ${r.information?.lower.toFixed(1)} lower / ${r.information?.higher.toFixed(1)} higher`}
+                        {r.fallback ? "Fallback route: module 1 had no usable scored questions, so no ability-based decision was possible." : <>Provisional θ {r.theta.toFixed(2)} (EAP) {r.method === "theta-cut" ? `vs routing point ${r.thetaCut?.toFixed(2)}` : `· information ${r.information?.lower.toFixed(1)} lower / ${r.information?.higher.toFixed(1)} higher`}</>}
                         {r.estimatedParamCount > 0 && " · estimated parameters"}
                       </span>
                     </div>

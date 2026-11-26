@@ -1,5 +1,5 @@
 import { mle, testInformation, type MleResult, type ScoredResponse } from "./irt";
-import { operationalItems, resolveItem, slotsFor } from "./exam";
+import { EXAM_BLUEPRINT, operationalItems, resolveItem, slotsFor } from "./exam";
 import type { SectionId } from "./taxonomy";
 import type { AdaptiveExam, Question } from "./types";
 
@@ -22,6 +22,8 @@ import type { AdaptiveExam, Question } from "./types";
  * 3. Range = scale ± SD·cSEM, with cSEM(θ) = 1/√TIF(θ) of the administered operational items
  *    (capped at 1.75, as in the manual) evaluated at the reported score's θ. It reflects
  *    measurement error under the estimated parameters only and is not a validated interval.
+ * 4. Insufficient evidence: fewer usable scored items than `minEvidenceShare` of the route, or a
+ *    flat likelihood, yields no estimate (and no total).
  */
 export interface ScoringConfig {
   version: string;
@@ -29,6 +31,11 @@ export interface ScoringConfig {
   scale: Record<SectionId, { mean: number; sd: number }>;
   bounds: { min: number; max: number; increment: number };
   csemCap: number;
+  /**
+   * Minimum share of the route's scored items (50 R&W, 40 Math) that must remain usable after
+   * invalidations. Below it, no estimate is reported: a handful of items cannot support one.
+   */
+  minEvidenceShare: number;
 }
 
 export const SCORING_CONFIGS: Record<string, ScoringConfig> = {
@@ -37,15 +44,19 @@ export const SCORING_CONFIGS: Record<string, ScoringConfig> = {
     scale: { rw: { mean: 521, sd: 121 }, math: { mean: 508, sd: 126 } },
     bounds: { min: 200, max: 800, increment: 10 },
     csemCap: 1.75,
+    minEvidenceShare: 0.5,
   },
 };
 export const CURRENT_SCORING_VERSION = "ascend-scoring-v1";
 export const SCORE_LABEL = "Estimated SAT Score — Unofficial Simulation";
 
-export interface SectionScore {
+export interface SectionEstimate {
+  status: "estimated";
   section: SectionId;
   branch: "lower" | "higher";
   scaled: number;
+  /** Unrounded scale-score standard error (SD × cSEM); totals combine these. */
+  se: number;
   range: [number, number];
   theta: number;
   pattern: MleResult["kind"];
@@ -57,6 +68,19 @@ export interface SectionScore {
   calibratedParamCount: number;
   configVersion: string;
 }
+
+/** Reported instead of a score when the administered evidence cannot support one. */
+export interface SectionInsufficient {
+  status: "insufficient";
+  section: SectionId;
+  branch: "lower" | "higher";
+  reason: string;
+  operationalTotal: number;
+  required: number;
+  configVersion: string;
+}
+
+export type SectionScore = SectionEstimate | SectionInsufficient;
 
 export interface SectionScoreInput {
   exam: AdaptiveExam;
@@ -86,7 +110,15 @@ export function scoreSection(input: SectionScoreInput): SectionScore {
     .filter((i) => questions[i.questionId] && !questions[i.questionId].invalidated && !input.excluded?.has(i.questionId))
     .map((i) => resolveItem(i, questions[i.questionId]));
   const responses: ScoredResponse[] = administered.map((r) => ({ params: r.params, correct: input.grades[r.questionId] === true }));
+  const bp = EXAM_BLUEPRINT[input.section];
+  const required = Math.ceil(config.minEvidenceShare * 2 * (bp.questions - bp.pretest));
+  const insufficient = (reason: string): SectionInsufficient => ({
+    status: "insufficient", section: input.section, branch: input.branch, reason, operationalTotal: responses.length, required, configVersion: config.version,
+  });
+  if (responses.length < required)
+    return insufficient(`Only ${responses.length} usable scored question(s) remain; at least ${required} are needed for an estimate.`);
   const est = mle(responses);
+  if (est.kind === "uninformative") return insufficient("The responses carry no usable information about ability under the item parameters.");
   const { mean, sd } = config.scale[input.section];
   const { min, max, increment } = config.bounds;
   const clamp = (x: number) => Math.min(max, Math.max(min, roundToIncrement(x, increment)));
@@ -94,11 +126,14 @@ export function scoreSection(input: SectionScoreInput): SectionScore {
   const reportedTheta = (scaled - mean) / sd;
   const info = testInformation(reportedTheta, administered.map((r) => r.params));
   const csem = Math.min(config.csemCap, info > 0 ? 1 / Math.sqrt(info) : config.csemCap);
+  const se = sd * csem;
   return {
+    status: "estimated",
     section: input.section,
     branch: input.branch,
     scaled,
-    range: [clamp(scaled - sd * csem), clamp(scaled + sd * csem)],
+    se,
+    range: [clamp(scaled - se), clamp(scaled + se)],
     theta: est.theta,
     pattern: est.kind,
     csem,
@@ -112,13 +147,18 @@ export function scoreSection(input: SectionScoreInput): SectionScore {
 
 export interface TotalScore {
   scaled: number;
-  /** Section errors combined as √(SEM_RW² + SEM_Math²), as in the Technical Manual. */
+  /** Unrounded total standard error, √(SE_RW² + SE_Math²) as in the Technical Manual §6.3.2. */
+  se: number;
   range: [number, number];
 }
 
-export function totalScore(rw: SectionScore, math: SectionScore): TotalScore {
-  const half = (s: SectionScore) => (s.range[1] - s.range[0]) / 2;
-  const spread = roundToIncrement(Math.sqrt(half(rw) ** 2 + half(math) ** 2), 10);
+/**
+ * Totals combine the unrounded section standard errors in quadrature, then round and clip once.
+ * Combining already-clipped section ranges would understate uncertainty near 200 and 800.
+ */
+export function totalScore(rw: SectionEstimate, math: SectionEstimate): TotalScore {
+  const se = Math.sqrt(rw.se ** 2 + math.se ** 2);
   const scaled = rw.scaled + math.scaled;
-  return { scaled, range: [Math.max(400, scaled - spread), Math.min(1600, scaled + spread)] };
+  const clamp = (x: number) => Math.min(1600, Math.max(400, roundToIncrement(x, 10)));
+  return { scaled, se, range: [clamp(scaled - se), clamp(scaled + se)] };
 }

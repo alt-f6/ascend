@@ -114,7 +114,7 @@ These are operational (scored) questions per form (AF Tables 10 and 16):
 
 ### 4.1 Item parameters (`src/lib/exam.ts`, `label-estimates-v1`)
 
-Packages may supply `irt: { a, b, c }` per item. Any parameter not marked `"calibrated"` (with a provenance note) is treated as an estimate. When parameters are missing or unusable (non-finite or out of range), Ascend estimates them from the author's difficulty label:
+Packages may supply `irt: { a, b, c }` per item. Any parameter not marked `"calibrated"` (with a provenance note) is treated as an estimate. Discriminations below a = 0.1 are rejected as effectively uninformative. When parameters are missing or unusable (non-finite or out of range), Ascend estimates them from the author's difficulty label:
 
 | Label | a | b | c (MCQ) | c (SPR) |
 | --- | --- | --- | --- | --- |
@@ -132,17 +132,19 @@ The metric is D = 1. a = 1.7 corresponds to unit discrimination on the normal-og
 
 A package may override the cut (`routing: { method: "theta-cut", thetaCut }`). It may also opt into **approximate maximum-information routing** (Luecht & Nungester, 1998; `method: "max-information"`), which routes to whichever module 2 form gives more test information at θ̂. That is sensible once a package ships real parameters for both forms.
 
-Routing never sees confidence, response time, pretest items or historical mastery. Adaptation happens only between modules. The decision, including θ̂, its posterior SD, the counts and the config version, is stored on the run when module 1 is submitted. **It is never recomputed.** Later key corrections change the score but not the route that was administered.
+Routing never sees confidence, response time, pretest items or historical mastery. Adaptation happens only between modules. The decision, including θ̂, its posterior SD, the counts and the config version, is stored on the run when module 1 is submitted. **It is never recomputed.** Later key corrections change the score but not the route that was administered. If module 1 leaves no usable scored item (for example, every one was invalidated), the decision is recorded as a **fallback** to the lower module (`fallback: "no-evidence"`) rather than presented as ability-based.
 
 Because this is pattern-based, no fixed number-correct threshold exists. Under label estimates, θ̂ ≈ 0 corresponds to about 60% expected correct on a balanced module, but the exact flip point depends on which items are answered correctly.
 
 ### 4.3 Scoring (`src/lib/scoring.ts`, `ascend-scoring-v1`)
 
-1. **θ̂ is the MLE** under 3PL/2PL, computed over all administered **operational** items in both modules, excluding pretest and invalidated items. A 1,001-point grid on [−5, 5] finds the global maximum (3PL likelihoods can be multimodal), and Newton–Raphson then refines it. A flipped wrong→right response can never lower θ̂: multiplying the likelihood by P/Q, which increases in θ, moves the argmax weakly right.
+1. **θ̂ is the MLE** under 3PL/2PL, computed over all administered **operational** items in both modules, excluding pretest and invalidated items. Log-probabilities are computed in a numerically stable form. A 1,001-point grid on [−5, 5] finds the global maximum (3PL likelihoods can be multimodal), and a safeguarded golden-section search then refines it inside the neighbouring grid cells. (The manual uses Newton–Raphson; both reach the same maximum.) A mixed pattern whose maximum lies on a bound is reported as a *boundary* solution, and a numerically flat likelihood as *uninformative*. A flipped wrong→right response can never lower θ̂: multiplying the likelihood by P/Q, which increases in θ, moves the argmax weakly right.
 2. **Conversion:** `scale = mean + SD·θ̂`, using the Class of 2025 moments (RW 521/121, Math 508/126). The result is clamped to 200–800 and rounded to the nearest 10. As documented for the real test, all correct → 800 and none correct → 200. There is no route-specific cap. Lower-route ceilings arise only because easy items carry little information at high θ. For example, with the demo form, 40% correct on Math module 1 and 100% on the lower module 2 yields ≈560. That is the same magnitude as the manual's "at most 580" gaming example, but this is a plausibility check, not validation.
-3. **Range:** scale ± SD·cSEM, where cSEM = 1/√TIF of the administered operational items, capped at 1.75 (the documented formula). It is evaluated at the θ of the *reported* score, so extreme patterns don't get absurd ranges. The total range combines the section ranges as √(a² + b²). **This is a model-based interval under estimated parameters. It ignores parameter uncertainty and is not a validated confidence interval.**
+3. **Range:** scale ± SD·cSEM, where cSEM = 1/√TIF of the administered operational items, capped at 1.75 (the documented formula). It is evaluated at the θ of the *reported* score, so extreme patterns don't get absurd ranges. The total combines the **unrounded** section standard errors as √(SE_RW² + SE_Math²) (TM §6.3.2), then rounds and clips once. Combining already-clipped section ranges would understate uncertainty near 800. **This is a model-based interval under estimated parameters. It ignores parameter uncertainty and is not a validated confidence interval.**
 4. No guessing penalty: a blank and a wrong answer score identically.
-5. Versioned and reproducible: each run stores its `routingVersion` and `scoringVersion`. Scores are always recomputed from stored attempts and are never stored as counters. The "original" estimate comes from `originalCorrect` plus any invalidations that existed before completion.
+5. **Insufficient evidence:** a section is estimated only when at least half of its route's scored items remain usable (25 of 50 R&W, 20 of 40 Math) and the likelihood is informative. Otherwise it shows "No estimate", and the total is withheld. This threshold is a simulator rule, not a College Board one.
+6. Versioned and reproducible: each run stores its `routingVersion` and `scoringVersion`. Scores are recomputed from stored attempts and are never stored as counters. The "estimate at completion" is computed from a snapshot of the grades and exclusions taken when the run completed (`completionInputs`). Later regrades, key corrections, invalidations and restorations therefore cannot change it.
+7. **Abandoned runs** never receive an estimate. Only answered questions in the abandoned module become attempts, so untouched questions add no skips, mistakes or mastery evidence.
 
 ### 4.4 Timing and state (`src/lib/exam-run.ts`)
 
@@ -151,7 +153,9 @@ Because this is pattern-based, no fixed number-correct threshold exists. Under l
 - **Deliberate differences from test day:**
   - Early module submission is allowed, following Bluebook *practice* tests.
   - The wall clock keeps running while the browser is closed. Ascend can't distinguish a crash from walking away, so it does not pause the way the proctor-assisted crash recovery does.
-  - If a module expires while the student is away, the next module waits for the student instead of silently consuming its own time. Late starts and break overruns are recorded as *timing irregularities* and shown on results and in history.
+  - If a module expires while the student is away (browser closed, or the player tab hidden), only the expired module is submitted. The next module waits for the student on a Resume Testing screen instead of silently consuming its own time.
+  - Only one test can be in progress. The rule is enforced inside the storage write transaction, so two tabs starting from the same snapshot cannot both commit a run; the losing tab opens the committed one.
+  - If a save conflict occurs during a test, the recovery download contains only that test's responses and timing, never question content or answer keys. A "Reload saved state" control resumes from the committed data. Late starts and break overruns are recorded as *timing irregularities* and shown on results and in history.
 - **Untimed practice mode** has no deadlines and an optional break. It is labelled everywhere, including results, the tests list and Exam History.
 - **Sealing:** while a test is in progress, every page except the player shows a lock screen. Modules are graded at submission, so the Analytics and Mistake Journal pages would otherwise reveal module 1 performance and the route.
 

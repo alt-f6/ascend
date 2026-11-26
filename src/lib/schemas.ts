@@ -149,7 +149,7 @@ export type PracticeSetInput = z.infer<typeof practiceSetInputSchema>;
 export const moduleSlotSchema = z.enum(["rw1", "rw2-lower", "rw2-higher", "math1", "math2-lower", "math2-higher"]);
 
 export const irtInputSchema = z.object({
-  a: z.number().positive().max(4),
+  a: z.number().min(0.1, "Discrimination below 0.1 carries effectively no information").max(4),
   b: z.number().min(-6).max(6),
   c: z.number().min(0).lt(0.5),
   /** "estimated" (default) or "calibrated" — calibrated requires a provenance note. */

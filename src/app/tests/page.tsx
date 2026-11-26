@@ -46,7 +46,14 @@ function StartDialog({ exam, onClose }: { exam: AdaptiveExam; onClose: () => voi
     if (!runId) return;
     // Navigate in the same tick so the exam gate never flashes on this page.
     router.push(`/tests/run/${runId}`);
-    void flush();
+    if (await flush()) return;
+    // A competing start from another tab won inside the write transaction: open that run.
+    const current = getDB();
+    const committed = current ? findActiveRun(current) : undefined;
+    if (committed && committed.id !== runId) {
+      toast.info("Another tab already started a practice test. Opening it.");
+      router.replace(`/tests/run/${committed.id}`);
+    }
   };
 
   return (
@@ -220,8 +227,8 @@ export default function PracticeTests() {
                       <span className="ml-2 text-xs text-muted-foreground">{SCOPE_LABELS[run.scope]}</span>
                     </td>
                     <td className="tnum px-2 font-semibold">{score?.total?.scaled ?? "—"}</td>
-                    <td className="tnum px-2">{score?.sections.rw?.scaled ?? "—"}</td>
-                    <td className="tnum px-2">{score?.sections.math?.scaled ?? "—"}</td>
+                    <td className="tnum px-2">{score?.sections.rw?.status === "estimated" ? score.sections.rw.scaled : "—"}</td>
+                    <td className="tnum px-2">{score?.sections.math?.status === "estimated" ? score.sections.math.scaled : "—"}</td>
                     <td className="px-2 text-xs text-muted-foreground">
                       {run.abandonedAt ? "Ended early" : run.mode === "strict" ? "Strict timing" : "Untimed practice"}
                       {sample && " · demo"}

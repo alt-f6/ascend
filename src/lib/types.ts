@@ -393,6 +393,11 @@ export interface RoutingDecision {
   thetaCut?: number;
   estimatedParamCount: number;
   decidedAt: string;
+  /**
+   * Set when module 1 left no usable scored evidence (e.g. every item invalidated). The branch
+   * is then a fixed default, not an ability-based decision.
+   */
+  fallback?: "no-evidence";
 }
 
 export type ExamIrregularityKind = "late_start" | "break_overrun" | "auto_submitted";
@@ -415,6 +420,11 @@ export interface ExamRun {
   completedAt?: string;
   /** Ended by the student before every module was taken. No score is reported. */
   abandonedAt?: string;
+  /**
+   * Scoring inputs as they stood at completion (grades and items already excluded), so the
+   * "estimate at completion" never changes when keys, grades or invalidations change later.
+   */
+  completionInputs?: { grades: Record<string, boolean | null>; excluded: string[] };
 }
 
 export interface DB {

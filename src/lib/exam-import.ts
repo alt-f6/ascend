@@ -54,8 +54,53 @@ const DIFF_RANK: Record<Difficulty, number> = { easy: 0, medium: 1, hard: 2 };
 /** Official R&W module order by domain (Technical Manual, Table 2.2). */
 const RW_DOMAIN_ORDER = ["rw.craft-and-structure", "rw.information-and-ideas", "rw.standard-english-conventions", "rw.expression-of-ideas"];
 
-function sameHeader(a: AdaptiveExam, h: ExamHeaderInput, sourceName: string): boolean {
-  return a.title === h.title && a.sourceName === sourceName && [...a.sections].sort().join() === [...new Set(h.sections)].sort().join();
+/** Headers must match exactly (after normalization) for module files to join one exam, including routing. */
+function sameHeader(a: Pick<AdaptiveExam, "title" | "sourceName" | "sections" | "routing">, b: Pick<AdaptiveExam, "title" | "sourceName" | "sections" | "routing">): boolean {
+  return a.title === b.title && a.sourceName === b.sourceName
+    && [...new Set(a.sections)].sort().join() === [...new Set(b.sections)].sort().join()
+    && JSON.stringify(a.routing ?? null) === JSON.stringify(b.routing ?? null);
+}
+
+/**
+ * Invariants of the assembled exam (all imported modules together), checked identically for a full
+ * package, for each incremental module import, and again when a preview is applied:
+ * no question id or content appears twice except a pretest item shared by the two module 2 forms
+ * of a section, and the higher module 2 must be clearly harder than the lower one.
+ */
+export function assembledExamErrors(exam: AdaptiveExam, lookup: (id: string) => Question | undefined): string[] {
+  const errors: string[] = [];
+  const byId = new Map<string, { slot: ModuleSlotId; pretest: boolean }>();
+  const byContent = new Map<string, { id: string; slot: ModuleSlotId }>();
+  for (const m of Object.values(exam.modules)) {
+    if (!m) continue;
+    for (const item of m.items) {
+      const prior = byId.get(item.questionId);
+      if (prior) {
+        const shared = prior.pretest && item.pretest && prior.slot !== m.slot && SLOT_INFO[prior.slot].section === m.section
+          && SLOT_INFO[prior.slot].stage === 2 && SLOT_INFO[m.slot].stage === 2;
+        if (!shared) errors.push(`${slotLabel(m.slot)}: question id ${item.questionId} is used more than once in this exam (also in ${slotLabel(prior.slot)})`);
+        continue;
+      }
+      byId.set(item.questionId, { slot: m.slot, pretest: item.pretest });
+      const q = lookup(item.questionId);
+      if (!q) continue;
+      const key = questionContentKey(q);
+      const twin = byContent.get(key);
+      if (twin) errors.push(`${slotLabel(m.slot)}: question ${item.questionId} has identical content to question ${twin.id} in ${slotLabel(twin.slot)}`);
+      else byContent.set(key, { id: item.questionId, slot: m.slot });
+    }
+  }
+  for (const section of exam.sections) {
+    const slots = slotsFor(section);
+    const lower = exam.modules[slots.lower];
+    const higher = exam.modules[slots.higher];
+    if (!lower || !higher) continue;
+    const lb = summarize(lower, lookup).meanB;
+    const hb = summarize(higher, lookup).meanB;
+    if (hb < lb + 0.25)
+      errors.push(`${section === "rw" ? "Reading and Writing" : "Math"}: the higher-difficulty module 2 must be clearly harder than the lower module (mean b ${hb.toFixed(2)} vs ${lb.toFixed(2)})`);
+  }
+  return errors;
 }
 
 /**
@@ -100,7 +145,7 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
   const sourceType: SourceType = opts.sample ? "sample" : source.type;
   const sections = [...new Set(header.sections)];
   const existing = Object.hasOwn(db.adaptiveExams, header.id) ? db.adaptiveExams[header.id] : undefined;
-  if (existing && !sameHeader(existing, header, source.name))
+  if (existing && !sameHeader(existing, { title: header.title, sourceName: source.name, sections: header.sections, routing: header.routing }))
     errors.push(`An exam with id "${header.id}" already exists with a different title, source or sections. Module files for one exam must repeat the same "exam" header.`);
 
   const placed = new Map<string, { slot: ModuleSlotId; pretest: boolean }>();
@@ -108,7 +153,6 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
   const existingModuleIds = new Set(Object.values(existing?.modules ?? {}).map((m) => m!.id));
   const seenSlots = new Set<ModuleSlotId>();
   const seenModuleIds = new Set<string>();
-  const seenContent = new Map<string, string>();
   const byContent = new Map<string, string>();
   for (const q of Object.values(db.questions)) byContent.set(questionContentKey(q), q.id);
 
@@ -141,7 +185,6 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
       const prior = placed.get(qi.id);
       const sharedPretest = Boolean(prior && qi.pretest && prior.pretest && prior.slot !== mi.slot
         && SLOT_INFO[prior.slot].section === info.section && SLOT_INFO[prior.slot].stage === 2 && info.stage === 2);
-      if (prior && !sharedPretest) errors.push(`${qWhere}: question id is used more than once in this exam`);
       placed.set(qi.id, { slot: mi.slot, pretest: Boolean(qi.pretest) });
       if (info.section === "rw" && qi.type !== "mcq") errors.push(`${qWhere}: Reading and Writing questions must be multiple choice`);
       if (qi.type === "mcq" && qi.options?.length !== 4) errors.push(`${qWhere}: multiple-choice questions must have exactly 4 options (A–D)`);
@@ -152,9 +195,6 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
       if (!q) return;
       if (acceptedKeys(q).length === 0) errors.push(`${qWhere}: an answer key is required (routing and scoring grade automatically)`);
       const key = questionContentKey(q);
-      const twin = seenContent.get(key);
-      if (twin && !(sharedPretest && twin === q.id)) errors.push(`${qWhere}: identical content to question ${twin} in this file`);
-      seenContent.set(key, q.id);
       const sibling = built.get(q.id);
       if (sharedPretest && sibling && !canReuseQuestion(sibling, q)) errors.push(`${qWhere}: shared pretest question differs between the module 2 forms`);
       if (qi.irt?.source === "calibrated" && !qi.irt.note?.trim())
@@ -164,8 +204,12 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
       if (sharedPretest && sibling) {
         // Already collected from the other module 2 form in this file.
       } else if (ex) {
-        if (canReuseQuestion(ex, q)) reused.push(q.id);
-        else errors.push(`${qWhere}: question id already exists with different content. Rename the id.`);
+        if (canReuseQuestion(ex, q)) {
+          reused.push(q.id);
+          const sets = ex.setIds.map((id) => db.sets[id]?.title ?? id);
+          if (sets.length)
+            warnings.push(`${qWhere}: already in practice set ${sets.map((t) => `“${t}”`).join(", ")}; it stays visible there and the student may have seen it`);
+        } else errors.push(`${qWhere}: question id already exists with different content. Rename the id.`);
       } else {
         const dup = byContent.get(key);
         if (dup) warnings.push(`${qWhere}: looks identical to existing question ${dup}; it may have been seen in practice`);
@@ -223,19 +267,19 @@ export function previewExamImport(db: DB, raw: string, opts: { sample?: boolean;
     createdAt: now,
   };
 
+  errors.push(...assembledExamErrors(exam, lookup));
   const routes: RouteDistribution[] = [];
   for (const section of sections) {
     const slots = slotsFor(section);
     const stage1 = exam.modules[slots.stage1];
     const lower = exam.modules[slots.lower];
     const higher = exam.modules[slots.higher];
-    if (lower && higher) {
-      const lb = summarize(lower, lookup).meanB;
-      const hb = summarize(higher, lookup).meanB;
-      if (hb < lb + 0.25)
-        errors.push(`${section === "rw" ? "Reading and Writing" : "Math"}: the higher-difficulty module 2 must be clearly harder than the lower module (mean b ${hb.toFixed(2)} vs ${lb.toFixed(2)})`);
-    }
     if (!stage1) continue;
+    // SAT assembly: the two module 2 forms bracket module 1 in difficulty.
+    const s1b = summarize(stage1, lookup).meanB;
+    const name = section === "rw" ? "Reading and Writing" : "Math";
+    if (lower && summarize(lower, lookup).meanB >= s1b) warnings.push(`${name}: the lower-difficulty module 2 is not easier than module 1 (mean b ${summarize(lower, lookup).meanB.toFixed(2)} vs ${s1b.toFixed(2)})`);
+    if (higher && summarize(higher, lookup).meanB <= s1b) warnings.push(`${name}: the higher-difficulty module 2 is not harder than module 1 (mean b ${summarize(higher, lookup).meanB.toFixed(2)} vs ${s1b.toFixed(2)})`);
     for (const [branch, m] of [["lower", lower], ["higher", higher]] as const) {
       if (!m) continue;
       const counts: Record<string, number> = {};
@@ -298,6 +342,7 @@ export function applyExamImport(db: DB, preview: ExamImportPreview): DB {
   const added = preview.modules.map((m) => m.slot);
   if (current) {
     for (const slot of added) if (current.modules[slot]) throw new Error(`Module ${slot} already exists`);
+    if (!sameHeader(current, incoming)) throw new Error("The exam header does not match the imported draft");
   } else if (preview.existing) throw new Error("The exam changed since the preview");
   const exam: AdaptiveExam = current
     ? { ...current, modules: { ...current.modules, ...Object.fromEntries(added.map((s) => [s, incoming.modules[s]])) } }
@@ -312,5 +357,8 @@ export function applyExamImport(db: DB, preview: ExamImportPreview): DB {
     if (!ex) throw new Error(`Question ${id} is missing`);
     questions[id] = { ...ex, examIds: [...new Set([...(ex.examIds ?? []), exam.id])] };
   }
+  // Re-check the assembled exam against current data: a stale preview may predate other modules.
+  const problems = assembledExamErrors(exam, (id) => questions[id]);
+  if (problems.length) throw new Error(problems[0]);
   return { ...db, questions, adaptiveExams: { ...db.adaptiveExams, [exam.id]: exam } };
 }
