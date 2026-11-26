@@ -62,6 +62,8 @@ export interface Question {
   /** History of answer-key corrections. The latest entry is authoritative. */
   keyCorrections?: { at: string; previous: string | null; next: string; note: string }[];
   tutorExplanation?: string;
+  /** Adaptive examination packages that contain this question. Kept out of practice pools to avoid spoiling the exam. */
+  examIds?: string[];
 }
 
 export interface PracticeSet {
@@ -90,7 +92,7 @@ export interface QuestionResponse {
   revealed?: boolean;
 }
 
-export type SessionKind = "set" | "custom" | "mistakes";
+export type SessionKind = "set" | "custom" | "mistakes" | "adaptive";
 
 export interface Session {
   id: string;
@@ -108,6 +110,9 @@ export interface Session {
   elapsedMs: number; // Active study time only
   currentIndex: number;
   responses: Record<string, QuestionResponse>;
+  /** Adaptive exam module sessions only. */
+  examRunId?: string;
+  examSlot?: ModuleSlotId;
 }
 
 export type GradeSource = "auto" | "manual" | "tutor" | "ungraded";
@@ -322,6 +327,96 @@ export interface Settings {
   sidebarCollapsed: boolean;
 }
 
+// ---------- Adaptive practice tests ----------
+
+/** Administered module positions in one attempt. */
+export type ExamStage = "rw1" | "rw2" | "math1" | "math2";
+/** Authored module slots in a package: module 1 plus two module 2 branches per section. */
+export type ModuleSlotId = "rw1" | "rw2-lower" | "rw2-higher" | "math1" | "math2-lower" | "math2-higher";
+export type ModuleBranch = "standard" | "lower" | "higher";
+
+/** 3PL item parameters on the logistic metric with D = 1.702. */
+export interface IrtParams {
+  a: number;
+  b: number;
+  c: number;
+}
+
+export interface ExamItem {
+  questionId: string;
+  /** Unscored pretest item: administered like any other, excluded from routing and scoring. */
+  pretest: boolean;
+  /** Author-supplied parameters. "estimated" is the default; "calibrated" requires a documented dataset. */
+  irt?: IrtParams & { source: "estimated" | "calibrated"; note?: string };
+}
+
+export interface ExamModule {
+  id: string;
+  slot: ModuleSlotId;
+  section: SectionId;
+  title: string;
+  items: ExamItem[];
+  importedAt: string;
+}
+
+export type ExamRoutingOverride = { method: "max-information" } | { method: "theta-cut"; thetaCut: number };
+
+export interface AdaptiveExam {
+  id: string;
+  title: string;
+  description: string;
+  sourceName: string;
+  sourceType: SourceType;
+  /** Sections this package covers. Full-length packages cover both. */
+  sections: SectionId[];
+  modules: Partial<Record<ModuleSlotId, ExamModule>>;
+  provenance: { generator?: string; license?: string; notes?: string };
+  routing?: ExamRoutingOverride;
+  createdAt: string;
+}
+
+export type ExamScope = "full" | "rw" | "math";
+export type ExamRunMode = "strict" | "untimed";
+export type ExamStep = ExamStage | "break";
+
+export interface RoutingDecision {
+  section: SectionId;
+  configVersion: string;
+  method: "max-information" | "theta-cut";
+  branch: "lower" | "higher";
+  theta: number;
+  thetaSd: number;
+  operationalCorrect: number;
+  operationalTotal: number;
+  /** Module 2 information at the provisional estimate (max-information routing). */
+  information?: { lower: number; higher: number };
+  thetaCut?: number;
+  estimatedParamCount: number;
+  decidedAt: string;
+}
+
+export type ExamIrregularityKind = "late_start" | "break_overrun" | "auto_submitted";
+
+export interface ExamRun {
+  id: string;
+  examId: string;
+  title: string;
+  scope: ExamScope;
+  mode: ExamRunMode;
+  status: "in_progress" | "completed";
+  steps: ExamStep[];
+  modules: Partial<Record<ExamStage, { slot: ModuleSlotId; sessionId: string }>>;
+  routing: Partial<Record<SectionId, RoutingDecision>>;
+  break: { startedAt: string; deadlineAt: number | null; endedAt?: string } | null;
+  irregularities: { at: string; kind: ExamIrregularityKind; step: ExamStep; detail: string }[];
+  routingVersion: string;
+  scoringVersion: string;
+  createdAt: string;
+  completedAt?: string;
+  /** Ended by the student before every module was taken. No score is reported. */
+  abandonedAt?: string;
+}
+
 export interface DB {
   schemaVersion: number;
   settings: Settings;
@@ -338,6 +433,8 @@ export interface DB {
   learningNotes: Record<string, LearningNote>;
   historical: Record<string, HistoricalResult>;
   customSubskills: Record<string, string[]>;
+  adaptiveExams: Record<string, AdaptiveExam>;
+  examRuns: Record<string, ExamRun>;
 }
 
 export type Collection = Exclude<keyof DB, "schemaVersion">;

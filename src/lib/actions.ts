@@ -1,12 +1,13 @@
 "use client";
 
-import { createSession, sessionFromSet, submitExpiredSessions } from "./session";
+import { createSession, sessionFromSet } from "./session";
+import { reconcileTimers } from "./exam-run";
 import { mutate, getDB } from "./store";
 import type { SetMode } from "./types";
 
 /** Start (or resume) a session for a practice set. Returns the session id. */
 export function startSetSession(setId: string, timed: boolean): string | null {
-  const db = mutate(submitExpiredSessions);
+  const db = mutate(reconcileTimers);
   const set = db?.sets[setId];
   if (!db || !set) return null;
   const existing = Object.values(db.sessions).find((s) => s.setId === setId && s.status === "in_progress");
@@ -36,7 +37,7 @@ export function startCustomSession(params: {
 
 export function discardSession(id: string) {
   mutate((db) => {
-    const d = submitExpiredSessions(db);
+    const d = reconcileTimers(db);
     const s = d.sessions[id];
     if (!s || s.status !== "in_progress") return d;
     const sessions = { ...d.sessions };

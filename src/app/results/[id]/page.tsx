@@ -132,6 +132,15 @@ export default function ResultsPage() {
         }
       />
 
+      {s.examRunId && (
+        <Panel className="mb-4">
+          <p className="text-sm text-muted-foreground">
+            This is one module of an adaptive practice test. Estimated scores, the route and unscored questions are on the{" "}
+            <Link href={`/tests/results/${s.examRunId}`} className="text-foreground underline">full test results</Link>.
+          </p>
+        </Panel>
+      )}
+
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-7">
         <Stat label="Accuracy" value={accuracy === null ? "—" : `${accuracy}%`} sub={`${data.correct}/${data.graded} graded`} tone="brand" />
         <Stat label="Correct" value={data.correct} tone="success" />

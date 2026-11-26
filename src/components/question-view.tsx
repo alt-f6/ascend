@@ -2,7 +2,9 @@
 
 import { CartesianGrid, Legend, Line, ComposedChart, ResponsiveContainer, Scatter, Tooltip, XAxis, YAxis } from "recharts";
 import { cn } from "@/lib/utils";
+import { parseNumeric, satResponseLength } from "@/lib/grading";
 import type { Question, QuestionGraph, QuestionTable } from "@/lib/types";
+import { Input } from "@/components/ui/input";
 import { MathText } from "./math-text";
 
 export function QTable({ table }: { table: QuestionTable }) {
@@ -165,6 +167,44 @@ export function OptionRow({
           {eliminated ? "↺" : <span className="line-through">{id}</span>}
         </button>
       )}
+    </div>
+  );
+}
+
+/** Student-produced response entry with a live, non-grading preview of how the answer is read. */
+export function SprInput({ value, onChange, gradingTolerance, disabled }: { value: string; onChange: (v: string) => void; gradingTolerance?: number; disabled?: boolean }) {
+  const parsed = value ? parseNumeric(value) : null;
+  const tooLong = parsed && gradingTolerance === undefined && parsed.raw.length > satResponseLength(parsed.raw);
+  return (
+    <div className="max-w-xs">
+      <label htmlFor="spr" className="text-xs text-muted-foreground">
+        Your answer
+      </label>
+      <Input
+        id="spr"
+        autoComplete="off"
+        spellCheck={false}
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        className="mt-1 h-11 text-lg tnum"
+        placeholder="e.g. 5/3, -0.5"
+      />
+      <div className="mt-1.5 min-h-5 text-xs text-muted-foreground">
+        {value ? (
+          tooLong ? (
+            <span className="text-warning">Use at most {satResponseLength(parsed.raw)} characters for this SAT response.</span>
+          ) : parsed ? (
+            <span>
+              Answer preview: <MathText text={parsed.den === 1 || parsed.decimals !== null ? `$${value.replace("−", "-")}$` : `$\\frac{${parsed.num < 0 ? "-" : ""}${Math.abs(parsed.num)}}{${parsed.den}}$`} />
+            </span>
+          ) : (
+            <span className="text-warning">Not a valid entry. Use integers, decimals, or fractions like 5/3.</span>
+          )
+        ) : (
+          "Fractions, decimals and negatives are accepted. Mixed numbers are not."
+        )}
+      </div>
     </div>
   );
 }

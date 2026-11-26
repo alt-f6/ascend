@@ -23,6 +23,13 @@ import { SAMPLE_SET } from "@/lib/sample";
 import { copyText } from "@/lib/actions";
 import { skillLabel } from "@/lib/taxonomy";
 import { VOCAB_SCHEMA_VERSION } from "@/lib/schemas";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { applyExamImport, previewExamImport, type ExamImportPreview } from "@/lib/exam-import";
+import { buildDemoExam, DEMO_EXAM_ID } from "@/lib/exam-demo";
+import { buildExamGenerationPrompt, buildModuleGenerationPrompt } from "@/lib/exam-prompts";
+import { MODULE_SLOTS, slotLabel } from "@/lib/exam";
+import { DOMAINS } from "@/lib/taxonomy";
+import type { ModuleSlotId } from "@/lib/types";
 
 const VOCAB_EXAMPLE = {
   schemaVersion: VOCAB_SCHEMA_VERSION,
@@ -309,11 +316,12 @@ function VocabImport() {
   );
 }
 
-function TutorImport({ sessionId }: { sessionId: string | null }) {
+function TutorImport({ sessionId, runId }: { sessionId: string | null; runId: string | null }) {
   const db = useDB()!;
   const [raw, setRaw] = useState("");
   const [result, setResult] = useState<{ errors: string[]; changes: string[] } | null>(null);
-  const example = { ...TUTOR_REVIEW_EXAMPLE, sessionId: sessionId ?? TUTOR_REVIEW_EXAMPLE.sessionId };
+  const { sessionId: exampleSession, ...exampleRest } = TUTOR_REVIEW_EXAMPLE;
+  const example = runId ? { ...exampleRest, examRunId: runId } : { ...exampleRest, sessionId: sessionId ?? exampleSession };
   const submitted = Object.values(db.sessions)
     .filter((s) => s.status === "submitted")
     .sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""))
@@ -375,26 +383,170 @@ function TutorImport({ sessionId }: { sessionId: string | null }) {
   );
 }
 
+function ExamImport() {
+  const db = useDB()!;
+  const router = useRouter();
+  const [raw, setRaw] = useState("");
+  const [slot, setSlot] = useState<ModuleSlotId>("rw1");
+  const preview: ExamImportPreview | null = useMemo(() => (raw.trim() ? previewExamImport(db, raw) : null), [db, raw]);
+  const draft = Object.values(db.adaptiveExams).find((e) => e.sourceType !== "sample");
+
+  const doImport = async (text: string, sample = false) => {
+    try {
+      const fresh = previewExamImport(getDB()!, text, { sample });
+      if (!fresh.ok) throw new Error(fresh.errors[0]);
+      if (!mutate((d) => applyExamImport(d, fresh)) || !(await flush())) return;
+      toast.success(fresh.missingSlots.length ? `Saved draft “${fresh.exam!.title}”. ${fresh.missingSlots.length} module(s) still missing.` : `“${fresh.exam!.title}” is ready to start.`);
+      setRaw("");
+      if (!fresh.missingSlots.length) router.push("/tests");
+    } catch (e) {
+      toast.error(`Import failed: ${(e as Error).message}. No data was changed.`);
+    }
+  };
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-[1fr_400px]">
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <FileButton onText={setRaw} />
+          {!db.adaptiveExams[DEMO_EXAM_ID] && (
+            <Button variant="ghost" size="sm" onClick={() => void doImport(JSON.stringify(buildDemoExam()), true)}>
+              <Sparkles /> Load demo test
+            </Button>
+          )}
+        </div>
+        <Textarea
+          value={raw}
+          onChange={(e) => setRaw(e.target.value)}
+          placeholder='Paste a full test ({"kind": "ascend.adaptiveExam", ...}) or one module ({"kind": "ascend.adaptiveModule", ...})'
+          className="min-h-72 font-mono text-xs"
+          spellCheck={false}
+        />
+        {preview && <Issues errors={preview.errors} warnings={preview.warnings} />}
+        {preview?.exam && preview.modules.length > 0 && (
+          <Panel
+            title={
+              <span className="flex items-center gap-2">
+                {preview.ok ? <CheckCircle2 className="size-4 text-success" /> : <AlertCircle className="size-4 text-error" />}
+                Preview — {preview.exam.title}
+              </span>
+            }
+            action={
+              <Button size="sm" disabled={!preview.ok} onClick={() => void doImport(raw)}>
+                Import {preview.modules.length} module{preview.modules.length > 1 ? "s" : ""}
+              </Button>
+            }
+          >
+            <div className="text-xs text-muted-foreground">
+              {preview.existing ? "Adds to an existing draft. " : ""}Source: {preview.exam.sourceName} {preview.exam.sourceType !== "official" && <Chip tone="warning">Unofficial</Chip>} ·{" "}
+              {preview.questions.length} new question(s){preview.reusedQuestionIds.length ? `, ${preview.reusedQuestionIds.length} reused` : ""}
+            </div>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full min-w-[520px] text-xs">
+                <thead className="text-left text-muted-foreground">
+                  <tr>
+                    <th className="py-1 font-medium">Module</th>
+                    <th className="font-medium">Questions</th>
+                    <th className="font-medium">Pretest</th>
+                    <th className="font-medium">Easy/Med/Hard</th>
+                    <th className="font-medium">SPR</th>
+                    <th className="font-medium">Mean b</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {preview.modules.map((m) => (
+                    <tr key={m.slot}>
+                      <td className="py-1.5">{slotLabel(m.slot)}</td>
+                      <td className="tnum">{m.count}</td>
+                      <td className="tnum">{m.pretest}</td>
+                      <td className="tnum">{m.difficulty.easy}/{m.difficulty.medium}/{m.difficulty.hard}</td>
+                      <td className="tnum">{m.slot.startsWith("math") ? m.spr : "—"}</td>
+                      <td className="tnum" title={m.labelEstimated ? `${m.labelEstimated} estimated from difficulty labels` : "Author parameters"}>{m.meanB.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {preview.routes.length > 0 && (
+              <details className="mt-3 text-xs">
+                <summary className="cursor-pointer text-muted-foreground">Scored domain counts per route</summary>
+                <table className="mt-2 w-full">
+                  <tbody className="divide-y divide-border">
+                    {preview.routes.flatMap((r) => r.domains.map((dm) => (
+                      <tr key={`${r.section}:${r.branch}:${dm.domainId}`}>
+                        <td className="py-1">Module 1 + {r.branch}</td>
+                        <td>{DOMAINS.find((x) => x.id === dm.domainId)?.name}</td>
+                        <td className={`tnum text-right ${dm.n < dm.min || dm.n > dm.max ? "text-warning" : ""}`}>
+                          {dm.n} <span className="text-muted-foreground">({dm.min}–{dm.max})</span>
+                        </td>
+                      </tr>
+                    )))}
+                  </tbody>
+                </table>
+              </details>
+            )}
+            <div className="mt-3 text-xs">
+              {preview.missingSlots.length ? (
+                <span className="text-warning">After import, still missing: {preview.missingSlots.map(slotLabel).join(", ")}. The test cannot be started until every module is valid.</span>
+              ) : (
+                <span className="text-success">Complete — ready to start after import.</span>
+              )}
+            </div>
+          </Panel>
+        )}
+      </div>
+      <div className="space-y-3">
+        <Panel title="Generate an adaptive test with an AI assistant">
+          <p className="text-xs text-muted-foreground">
+            A full test has 6 modules and 147 questions (98 are administered per attempt). Generating one module per reply is more reliable: every module file repeats the same exam header, and Ascend keeps a draft until all modules are present.
+          </p>
+          <div className="mt-3 space-y-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground">Module</span>
+              <Select value={slot} onValueChange={(v) => setSlot(v as ModuleSlotId)}>
+                <SelectTrigger className="h-8 flex-1"><SelectValue /></SelectTrigger>
+                <SelectContent>{MODULE_SLOTS.map((x) => <SelectItem key={x} value={x}>{slotLabel(x)}</SelectItem>)}</SelectContent>
+              </Select>
+            </div>
+            <CopyBlock
+              label="Per-module prompt"
+              text={buildModuleGenerationPrompt(slot, draft ? { id: draft.id, title: draft.title, sections: draft.sections, source: { type: draft.sourceType, name: draft.sourceName } } : undefined)}
+            />
+            <CopyBlock label="Full-test prompt" text={buildExamGenerationPrompt()} />
+          </div>
+          <p className="mt-3 text-[11px] text-muted-foreground">
+            Never paste protected or leaked test material. Generated questions are labelled unofficial; verify answer keys before relying on estimates.
+          </p>
+        </Panel>
+      </div>
+    </div>
+  );
+}
+
 function ImportInner() {
   const params = useSearchParams();
   const tab = params.get("tab") ?? "sets";
   return (
     <Page wide>
-      <PageHeader title="Import" description="Bring in AI-generated practice sets, vocabulary, and tutor reviews. Invalid imports never change existing data." />
+      <PageHeader title="Import" description="Bring in AI-generated practice sets, adaptive practice tests, vocabulary, and tutor reviews. Invalid imports never change existing data." />
       <Tabs defaultValue={tab}>
         <TabsList>
           <TabsTrigger value="sets">Practice sets</TabsTrigger>
+          <TabsTrigger value="exam">Adaptive tests</TabsTrigger>
           <TabsTrigger value="vocab">Vocabulary</TabsTrigger>
           <TabsTrigger value="tutor">Tutor review</TabsTrigger>
         </TabsList>
         <TabsContent value="sets" className="mt-4">
           <PracticeSetImport />
         </TabsContent>
+        <TabsContent value="exam" className="mt-4">
+          <ExamImport />
+        </TabsContent>
         <TabsContent value="vocab" className="mt-4">
           <VocabImport />
         </TabsContent>
         <TabsContent value="tutor" className="mt-4">
-          <TutorImport sessionId={params.get("session")} />
+          <TutorImport sessionId={params.get("session")} runId={params.get("run")} />
         </TabsContent>
       </Tabs>
       <p className="mt-6 text-xs text-muted-foreground">

@@ -20,6 +20,12 @@ Read `README.md` first. Key invariants to preserve when reviewing or changing co
 - **Imports only add data.** `applyPracticeSetImport` must throw on conflicts rather than overwrite.
 - **No `eval`/`Function`** for answer parsing. Imported text renders through `MathText` (React text + KaTeX with `trust: false`) or `Markdown` (no raw HTML).
 - **Exam-like sessions** (`isExamLike`) must not show answers, explanations, difficulty, skill labels, or vocabulary definitions before submission.
+- **Adaptive tests**:
+  - Routing uses only operational module 1 correctness. Decisions are stored on the `ExamRun` and never recomputed.
+  - Pretest and invalidated items never reach routing or scoring.
+  - Scores are derived (`scoreRun`), never stored. Never label an estimate as official.
+  - Module sessions stay sealed until the run completes (exam gate, `buildTutorReport`).
+  - Add new `ROUTING_CONFIGS` / `SCORING_CONFIGS` versions instead of editing released ones.
 - Schema changes: bump `DB_SCHEMA_VERSION` in `src/lib/db.ts` and add a migration step; bump import `schemaVersion` literals in `src/lib/schemas.ts` only for breaking changes.
 
 Before finishing any change run: `npm run typecheck && npm run lint && npm test && npm run build`.

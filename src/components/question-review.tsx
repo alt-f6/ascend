@@ -55,6 +55,7 @@ export function QuestionReview({
   r,
   index,
   defaultOpen = false,
+  badge,
 }: {
   db: DB;
   q: Question;
@@ -62,6 +63,8 @@ export function QuestionReview({
   r: QuestionResponse | undefined;
   index: number;
   defaultOpen?: boolean;
+  /** Extra label shown next to the status (e.g. unscored pretest). */
+  badge?: React.ReactNode;
 }) {
   const router = useRouter();
   const [open, setOpen] = useState(defaultOpen);
@@ -98,6 +101,7 @@ export function QuestionReview({
       <button onClick={() => setOpen((v) => !v)} className="flex w-full items-center gap-3 px-4 py-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg" aria-expanded={open}>
         <span className="tnum flex size-7 shrink-0 items-center justify-center rounded bg-muted text-xs font-semibold">{index + 1}</span>
         <StatusChip a={a} q={q} />
+        {badge}
         <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">{skillLabel(q.skillId)}{q.subskill ? ` · ${q.subskill}` : ""}</span>
         <span className="hidden sm:flex items-center gap-2">
           <DifficultyChip d={q.difficulty} />

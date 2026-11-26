@@ -7,6 +7,7 @@ import {
   BookOpen,
   CalendarCheck,
   ChevronsLeft,
+  ClipboardCheck,
   ChevronsRight,
   FileWarning,
   GitBranch,
@@ -38,6 +39,7 @@ const NAV = [
     label: "Study",
     items: [
       { href: "/practice", label: "Practice Library", icon: Library },
+      { href: "/tests", label: "Practice Tests", icon: ClipboardCheck },
       { href: "/skills", label: "Skill Tree", icon: GitBranch },
       { href: "/mistakes", label: "Mistake Journal", icon: FileWarning, badge: "mistakes" as const },
       { href: "/vocabulary", label: "Vocabulary", icon: BookOpen, badge: "vocab" as const },

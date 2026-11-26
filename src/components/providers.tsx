@@ -6,13 +6,14 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import { flush, getDB, initStore, mutate, useDB, useLoadError, useSaveError } from "@/lib/store";
-import { submitExpiredSessions } from "@/lib/session";
+import { findActiveRun, nextBreakDeadline, reconcileTimers } from "@/lib/exam-run";
 import { createBackup } from "@/lib/db";
 import { downloadText } from "@/lib/actions";
 import { AppShell } from "./app-shell";
+import { ExamGate, isGated } from "./exam-gate";
 
 function isPracticeRoute(path: string) {
-  return /^\/practice\/[^/]+$/.test(path);
+  return /^\/practice\/[^/]+$/.test(path) || /^\/tests\/run\/[^/]+$/.test(path);
 }
 
 export function Providers({ children }: { children: React.ReactNode }) {
@@ -25,15 +26,17 @@ export function Providers({ children }: { children: React.ReactNode }) {
     void initStore();
   }, []);
 
+  const activeRun = db ? findActiveRun(db) : undefined;
+  const gated = isGated(activeRun, pathname);
   const practice = isPracticeRoute(pathname);
   const theme = db ? (practice ? db.settings.practiceTheme : db.settings.theme) : "dark";
-  const nextDeadline = Object.values(db?.sessions ?? {}).reduce((next, s) =>
-    s.status === "in_progress" && s.deadlineAt !== null && pathname !== `/practice/${s.id}`
-      ? Math.min(next, s.deadlineAt) : next, Infinity);
+  const nextDeadline = Math.min(db ? nextBreakDeadline(db) : Infinity, Object.values(db?.sessions ?? {}).reduce((next, s) =>
+    s.status === "in_progress" && s.deadlineAt !== null && pathname !== `/practice/${s.id}` && pathname !== `/tests/run/${s.examRunId}`
+      ? Math.min(next, s.deadlineAt) : next, Infinity));
 
   useEffect(() => {
     if (!Number.isFinite(nextDeadline)) return;
-    const timer = setTimeout(() => mutate(submitExpiredSessions), Math.max(0, Math.ceil(nextDeadline - Date.now())));
+    const timer = setTimeout(() => mutate(reconcileTimers), Math.max(0, Math.ceil(nextDeadline - Date.now())));
     return () => clearTimeout(timer);
   }, [nextDeadline]);
 
@@ -61,6 +64,8 @@ export function Providers({ children }: { children: React.ReactNode }) {
             <span className="size-2 animate-pulse rounded-full bg-brand" /> Loading Ascend…
           </div>
         </div>
+      ) : gated ? (
+        <ExamGate run={activeRun!} />
       ) : practice ? (
         children
       ) : (

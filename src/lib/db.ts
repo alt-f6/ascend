@@ -2,7 +2,7 @@ import { z } from "zod";
 import { graphSchema, tableSchema, vocabItemSchema } from "./schemas";
 import { ERROR_TYPES, type DB, type Settings } from "./types";
 
-export const DB_SCHEMA_VERSION = 2;
+export const DB_SCHEMA_VERSION = 3;
 
 export const COLLECTIONS = [
   "settings",
@@ -19,6 +19,8 @@ export const COLLECTIONS = [
   "learningNotes",
   "historical",
   "customSubskills",
+  "adaptiveExams",
+  "examRuns",
 ] as const satisfies readonly (keyof DB)[];
 
 export function defaultSettings(): Settings {
@@ -52,6 +54,8 @@ export function emptyDB(): DB {
     learningNotes: {},
     historical: {},
     customSubskills: {},
+    adaptiveExams: {},
+    examRuns: {},
   };
 }
 
@@ -126,6 +130,8 @@ const MIGRATIONS: Record<number, (db: Record<string, unknown>) => Record<string,
       })),
     }),
   }),
+  // 2 → 3: adaptive practice tests. New collections only; existing records are untouched.
+  2: (db) => ({ ...db, schemaVersion: 3, adaptiveExams: db.adaptiveExams ?? {}, examRuns: db.examRuns ?? {} }),
 };
 
 function requireRecord(value: unknown, name: string): Record<string, unknown> {
@@ -179,7 +185,10 @@ const mode = z.enum(["topic", "mixed", "diagnostic", "timed", "learning"]);
 const sourceType = z.enum(["ai", "official", "manual", "sample", "other"]);
 const confidence = z.enum(["confident", "unsure", "guessed"]).nullable();
 const gradeSource = z.enum(["auto", "manual", "tutor", "ungraded"]);
-const sessionKind = z.enum(["set", "custom", "mistakes"]);
+const sessionKind = z.enum(["set", "custom", "mistakes", "adaptive"]);
+const moduleSlot = z.enum(["rw1", "rw2-lower", "rw2-higher", "math1", "math2-lower", "math2-higher"]);
+const examStage = z.enum(["rw1", "rw2", "math1", "math2"]);
+const finite = z.number().finite();
 const errorType = z.enum(ERROR_TYPES).nullable();
 const score = z.object({ total: num, math: num, rw: num });
 const response = z.object({ answer: nullableStr, eliminated: strs, marked: bool, confidence, timeMs: nonnegative, flaggedWords: strs, revealed: bool.optional() });
@@ -206,12 +215,14 @@ const backupDataSchema = z.object({
     contentHash: str, createdAt: timestamp, invalidated: z.object({ at: timestamp, reason: str }).optional(),
     ambiguous: z.object({ at: timestamp, note: str }).optional(), tutorExplanation: str.optional(),
     keyCorrections: z.array(z.object({ at: timestamp, previous: nullableStr, next: str, note: str })).optional(),
+    examIds: strs.optional(),
   })),
   sessions: objects(z.object({
     id: str, setId: nullableStr, kind: sessionKind, title: str, mode, questionIds: strs,
     timeLimitMs: num.positive().nullable(), deadlineAt: num.nullable(), status: z.enum(["in_progress", "submitted"]),
     startedAt: timestamp, submittedAt: timestamp.optional(), autoSubmitted: bool.optional(), elapsedMs: nonnegative,
     currentIndex: z.number().int().nonnegative(), responses: objects(response),
+    examRunId: str.optional(), examSlot: moduleSlot.optional(),
   }).refine((s) => (s.timeLimitMs === null ? s.deadlineAt === null : s.deadlineAt === Date.parse(s.startedAt) + s.timeLimitMs)
     && (s.status === "submitted") === Boolean(s.submittedAt), "Inconsistent session timing")),
   attempts: objects(z.object({
@@ -256,6 +267,35 @@ const backupDataSchema = z.object({
     verified: bool, note: str,
   })),
   customSubskills: objects(strs),
+  adaptiveExams: objects(z.object({
+    id: str, title: str, description: str, sourceName: str, sourceType, sections: z.array(section).min(1),
+    modules: z.partialRecord(moduleSlot, z.object({
+      id: str, slot: moduleSlot, section, title: str, importedAt: timestamp,
+      items: z.array(z.object({
+        questionId: str, pretest: bool,
+        irt: z.object({ a: finite, b: finite, c: finite, source: z.enum(["estimated", "calibrated"]), note: str.optional() }).optional(),
+      })),
+    })),
+    provenance: z.object({ generator: str.optional(), license: str.optional(), notes: str.optional() }),
+    routing: z.union([z.object({ method: z.literal("max-information") }), z.object({ method: z.literal("theta-cut"), thetaCut: finite })]).optional(),
+    createdAt: timestamp,
+  })),
+  examRuns: objects(z.object({
+    id: str, examId: str, title: str, scope: z.enum(["full", "rw", "math"]), mode: z.enum(["strict", "untimed"]),
+    status: z.enum(["in_progress", "completed"]), steps: z.array(z.union([examStage, z.literal("break")])),
+    modules: z.partialRecord(examStage, z.object({ slot: moduleSlot, sessionId: str })),
+    routing: z.partialRecord(section, z.object({
+      section, configVersion: str, method: z.enum(["max-information", "theta-cut"]), branch: z.enum(["lower", "higher"]),
+      theta: finite, thetaSd: finite, operationalCorrect: nonnegative, operationalTotal: nonnegative,
+      information: z.object({ lower: finite, higher: finite }).optional(), thetaCut: finite.optional(),
+      estimatedParamCount: nonnegative, decidedAt: timestamp,
+    })),
+    break: z.object({ startedAt: timestamp, deadlineAt: num.nullable(), endedAt: timestamp.optional() }).nullable(),
+    irregularities: z.array(z.object({
+      at: timestamp, kind: z.enum(["late_start", "break_overrun", "auto_submitted"]), step: z.union([examStage, z.literal("break")]), detail: str,
+    })),
+    routingVersion: str, scoringVersion: str, createdAt: timestamp, completedAt: timestamp.optional(), abandonedAt: timestamp.optional(),
+  })),
 });
 
 export const backupSchema = z.object({

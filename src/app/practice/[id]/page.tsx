@@ -33,12 +33,12 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { MathText } from "@/components/math-text";
-import { OptionRow, Stimulus, type OptionState } from "@/components/question-view";
+import { OptionRow, SprInput, Stimulus, type OptionState } from "@/components/question-view";
 import { Chip, DifficultyChip } from "@/components/bits";
 import { cn } from "@/lib/utils";
 import { flush, getDB, mutate, useDB, useSaveError } from "@/lib/store";
 import { goTo, isExamLike, isTimeUp, remainingMs, submitSession, tick, updateResponse } from "@/lib/session";
-import { acceptedKeys, parseNumeric, satResponseLength } from "@/lib/grading";
+import { acceptedKeys } from "@/lib/grading";
 import { formatClock } from "@/lib/ids";
 import { skillLabel } from "@/lib/taxonomy";
 import type { Confidence, QuestionResponse, Session } from "@/lib/types";
@@ -100,8 +100,9 @@ export default function PracticePlayer() {
   );
 
   const status = session?.status;
+  const adaptive = Boolean(session?.examRunId);
   useEffect(() => {
-    if (status !== "in_progress") return;
+    if (status !== "in_progress" || adaptive) return;
     let last = performance.now();
     let active = document.visibilityState === "visible" && document.hasFocus();
     const sample = () => {
@@ -148,7 +149,7 @@ export default function PracticePlayer() {
       document.removeEventListener("freeze", suspend);
       document.removeEventListener("resume", resume);
     };
-  }, [status, id, patchSession, doSubmit]);
+  }, [status, adaptive, id, patchSession, doSubmit]);
 
   useEffect(() => {
     if (status === "submitted" && session?.autoSubmitted && !submittingRef.current && !saveError) {
@@ -227,6 +228,17 @@ export default function PracticePlayer() {
       </div>
     );
   }
+  if (session.examRunId) {
+    // Adaptive modules are only taken (and reviewed) through the practice test player.
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-6 text-center">
+        <p className="text-sm text-muted-foreground">This module belongs to an adaptive practice test.</p>
+        <Button asChild>
+          <Link href={session.status === "submitted" ? `/tests/results/${session.examRunId}` : `/tests/run/${session.examRunId}`}>Open practice test</Link>
+        </Button>
+      </div>
+    );
+  }
   if (submitting || isTimeUp(session)) {
     return <div className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">Submitting and grading…</div>;
   }
@@ -257,8 +269,6 @@ export default function PracticePlayer() {
   const hasStimulus = Boolean(q.passage || q.secondaryPassage || q.table || q.graph);
   const lowTime = remaining !== null && remaining < 5 * 60_000;
   const practiceTheme = db.settings.practiceTheme;
-  const parsed = q.type === "spr" && r.answer ? parseNumeric(r.answer) : null;
-  const tooLong = parsed && q.gradingTolerance === undefined && parsed.raw.length > satResponseLength(parsed.raw);
 
   const optState = (oid: string): OptionState => {
     if (r.eliminated.includes(oid)) return "eliminated";
@@ -399,35 +409,7 @@ export default function PracticePlayer() {
                 ))}
               </div>
             ) : (
-              <div className="max-w-xs">
-                <label htmlFor="spr" className="text-xs text-muted-foreground">
-                  Your answer
-                </label>
-                <Input
-                  id="spr"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={r.answer ?? ""}
-                  onChange={(e) => setResp({ answer: e.target.value })}
-                  className="mt-1 h-11 text-lg tnum"
-                  placeholder="e.g. 5/3, -0.5"
-                />
-                <div className="mt-1.5 min-h-5 text-xs text-muted-foreground">
-                  {r.answer ? (
-                    tooLong ? (
-                      <span className="text-warning">Use at most {satResponseLength(parsed.raw)} characters for this SAT response.</span>
-                    ) : parsed ? (
-                      <span>
-                        Answer preview: <MathText text={parsed.den === 1 || parsed.decimals !== null ? `$${r.answer.replace("−", "-")}$` : `$\\frac{${parsed.num < 0 ? "-" : ""}${Math.abs(parsed.num)}}{${parsed.den}}$`} />
-                      </span>
-                    ) : (
-                      <span className="text-warning">Not a valid entry. Use integers, decimals, or fractions like 5/3.</span>
-                    )
-                  ) : (
-                    "Fractions, decimals and negatives are accepted. Mixed numbers are not."
-                  )}
-                </div>
-              </div>
+              <SprInput value={r.answer ?? ""} onChange={(answer) => setResp({ answer })} gradingTolerance={q.gradingTolerance} />
             )}
           </div>
 

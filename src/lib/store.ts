@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { COLLECTIONS, DB_SCHEMA_VERSION, migrate, seedDB } from "./db";
 import { createIndexedDBAdapter, type StorageAdapter, type StorageSnapshot } from "./storage";
-import { submitExpiredSessions } from "./session";
+import { reconcileTimers } from "./exam-run";
 import { normalizeText } from "./ids";
 import type { Collection, DB } from "./types";
 
@@ -39,7 +39,7 @@ function accept(snapshot: StorageSnapshot, db: DB) {
 }
 
 function handleFocus() {
-  void refresh().then(() => mutate(submitExpiredSessions));
+  void refresh().then(() => mutate(reconcileTimers));
 }
 
 async function refresh() {
@@ -86,7 +86,7 @@ export async function initStore(custom?: StorageAdapter): Promise<void> {
     });
   }
   if (state) {
-    mutate(submitExpiredSessions);
+    mutate(reconcileTimers);
     await flush();
   }
 }
@@ -197,7 +197,7 @@ export async function replaceDB(db: DB): Promise<void> {
     const snapshot = await adapter.update((latest) => {
       if (latest.revision !== baselineRevision || latest.generation !== generation)
         throw new Error("Another tab changed the database. Reopen Settings and try again.");
-      return { db: submitExpiredSessions(db), keys: COLLECTIONS, replace: true };
+      return { db: reconcileTimers(db), keys: COLLECTIONS, replace: true };
     });
     saveError = null;
     accept(snapshot, snapshot.data as unknown as DB);

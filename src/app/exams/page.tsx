@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { History, Pencil, Plus, Trash2 } from "lucide-react";
@@ -21,6 +22,8 @@ import {
 import { Chip, Empty, Page, PageHeader, Panel, ProgressBar, Stat } from "@/components/bits";
 import { mutate, useDB } from "@/lib/store";
 import { formatDate, uid } from "@/lib/ids";
+import { simulatedResults } from "@/lib/exam-report";
+import { SCOPE_LABELS } from "@/lib/exam";
 import type { ExamRecord } from "@/lib/types";
 
 const TYPE_LABEL: Record<ExamRecord["type"], string> = { official: "Official SAT", bluebook: "Bluebook practice test", other: "Other practice" };
@@ -69,14 +72,15 @@ export default function ExamHistory() {
   const bestOfficial = official.reduce((m, e) => Math.max(m, e.total), 0);
   const latestPractice = practice.find((e) => e.date);
   const target = db.settings.targets.total;
-  const chart = exams
-    .filter((e) => e.date)
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .map((e) => ({ date: e.date, official: e.type === "official" ? e.total : null, practice: e.type !== "official" ? e.total : null }));
+  const simulated = simulatedResults(db);
+  const chart = [
+    ...exams.filter((e) => e.date).map((e) => ({ date: e.date, official: e.type === "official" ? e.total : null, practice: e.type !== "official" ? e.total : null, simulated: null })),
+    ...simulated.filter((r) => r.scope === "full" && r.total !== null).map((r) => ({ date: r.date, official: null, practice: null, simulated: r.total })),
+  ].sort((a, b) => a.date.localeCompare(b.date));
 
   return (
     <Page wide>
-      <PageHeader title="Exam History" description="Official SAT results and full-length Bluebook practice tests, recorded separately." actions={<Button size="sm" onClick={() => setEditing(blank())}><Plus /> Record result</Button>} />
+      <PageHeader title="Exam History" description="Official SAT results, Bluebook practice tests, and Ascend simulation estimates, kept separate." actions={<Button size="sm" onClick={() => setEditing(blank())}><Plus /> Record result</Button>} />
       <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label="Best official" value={bestOfficial || "—"} sub="Official College Board" />
         <Stat label="Latest practice test" value={latestPractice?.total ?? "—"} sub={latestPractice ? `${formatDate(latestPractice.date)} · unofficial` : "none recorded"} />
@@ -97,6 +101,7 @@ export default function ExamHistory() {
                 <ReferenceLine y={target} stroke="var(--brand)" strokeDasharray="4 4" label={{ value: "Target", fill: "var(--brand)", fontSize: 11, position: "insideTopRight" }} />
                 <Line dataKey="official" name="Official" stroke="var(--chart-2)" strokeWidth={2} connectNulls dot={{ r: 3 }} isAnimationActive={false} />
                 <Line dataKey="practice" name="Bluebook practice" stroke="var(--chart-1)" strokeWidth={2} strokeDasharray="5 3" connectNulls dot={{ r: 3 }} isAnimationActive={false} />
+                <Line dataKey="simulated" name="Ascend simulation (estimate)" stroke="var(--chart-4)" strokeWidth={1.5} strokeDasharray="2 3" connectNulls dot={{ r: 3, strokeDasharray: "" }} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>
@@ -141,6 +146,40 @@ export default function ExamHistory() {
           </table>
         </div>
       )}
+      <Panel className="mt-4" title="Ascend simulations (estimated, unofficial)" bodyClassName="p-0">
+        {simulated.length === 0 ? (
+          <p className="p-4 text-xs text-muted-foreground">
+            Completed adaptive tests from <Link href="/tests" className="underline">Practice Tests</Link> appear here. They are simulation estimates, never official or Bluebook scores.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] text-sm">
+              <thead className="border-b border-border text-left text-[11px] uppercase tracking-wider text-muted-foreground">
+                <tr>
+                  <th className="px-4 py-2 font-medium">Date</th>
+                  <th className="px-2 py-2 font-medium">Test</th>
+                  <th className="px-2 py-2 font-medium">Est. total</th>
+                  <th className="px-2 py-2 font-medium">Est. math</th>
+                  <th className="px-2 py-2 font-medium">Est. R&W</th>
+                  <th className="px-2 py-2 font-medium">Conditions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {simulated.map((r) => (
+                  <tr key={r.runId}>
+                    <td className="px-4 py-2 whitespace-nowrap">{formatDate(r.date)}</td>
+                    <td className="px-2"><Link href={`/tests/results/${r.runId}`} className="hover:underline">{r.title}</Link> <Chip>Ascend simulation</Chip></td>
+                    <td className="tnum px-2 font-semibold">{r.total ?? "—"}</td>
+                    <td className="tnum px-2">{r.math ?? "—"}</td>
+                    <td className="tnum px-2">{r.rw ?? "—"}</td>
+                    <td className="px-2 text-xs text-muted-foreground">{SCOPE_LABELS[r.scope]} · {r.mode === "strict" ? "strict timing" : "untimed"}{r.irregular && r.mode === "strict" ? " · timing irregularities" : ""}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
       <Dialog open={!!editing} onOpenChange={(o) => !o && setEditing(null)}>
         <DialogContent className="sm:max-w-xl">
           <DialogHeader><DialogTitle>{editing && db.exams[editing.id] ? "Edit result" : "Record result"}</DialogTitle></DialogHeader>

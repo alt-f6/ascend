@@ -1,16 +1,18 @@
 import { acceptedKeys, effectiveKey, gradeAnswer, validAnswerKey } from "./grading";
 import { formatDuration, uid } from "./ids";
-import { formatZodError, tutorReviewSchema, PRACTICE_SET_SCHEMA_VERSION, TUTOR_REVIEW_SCHEMA_VERSION } from "./schemas";
+import { formatZodError, tutorReviewSchema, PRACTICE_SET_SCHEMA_VERSION, TUTOR_REVIEW_SCHEMA_VERSION, type TutorReviewInput } from "./schemas";
 import { attemptCorrectness, attemptId, confidenceLabel, correctAnswerKey, examElapsedMs, invalidateQuestion, manualGrade, sessionAttempts } from "./session";
 import { domainLabel, SECTION_NAMES, skillLabel } from "./taxonomy";
 import { mergeVocabItems, applyVocabImport } from "./importer";
-import type { DB } from "./types";
+import type { DB, Session } from "./types";
 import { ERROR_LABELS } from "./types";
 
 /** Full plain-text session report, self-contained so a tutor can verify grading. */
-export function buildTutorReport(db: DB, sessionId: string): string {
+export function buildTutorReport(db: DB, sessionId: string, opts: { footer?: boolean } = {}): string {
   const s = db.sessions[sessionId];
   if (!s || s.status !== "submitted") return "";
+  // Adaptive modules stay sealed until the whole test is finished.
+  if (s.examRunId && db.examRuns[s.examRunId]?.status !== "completed") return "";
   const L: string[] = [];
   const atts = sessionAttempts(db, s.id);
   const graded = atts.filter((a) => attemptCorrectness(a) !== null && db.questions[a.questionId] && !db.questions[a.questionId].invalidated);
@@ -72,10 +74,12 @@ export function buildTutorReport(db: DB, sessionId: string): string {
     }
     L.push("");
   });
-  L.push("---");
-  L.push(
-    `To send grades back, reply with JSON matching schema "ascend.tutorReview" v${TUTOR_REVIEW_SCHEMA_VERSION} (see Ascend → Import → Tutor review). Use sessionId "${s.id}" and the question ids above.`,
-  );
+  if (opts.footer !== false) {
+    L.push("---");
+    L.push(
+      `To send grades back, reply with JSON matching schema "ascend.tutorReview" v${TUTOR_REVIEW_SCHEMA_VERSION} (see Ascend → Import → Tutor review). Use sessionId "${s.id}" and the question ids above.`,
+    );
+  }
   return L.join("\n");
 }
 
@@ -98,6 +102,23 @@ export const TUTOR_REVIEW_EXAMPLE = {
   vocabulary: [{ word: "ubiquitous", partOfSpeech: "adjective", translationRu: "вездесущий", definition: "present everywhere" }],
 };
 
+/** A review targets one submitted session, or every module session of a completed adaptive test. */
+function reviewScope(db: DB, r: TutorReviewInput): { title: string; sessions: Session[] } | { error: string } {
+  if (r.examRunId !== undefined) {
+    const run = Object.hasOwn(db.examRuns, r.examRunId) ? db.examRuns[r.examRunId] : undefined;
+    if (!run) return { error: `Practice test ${r.examRunId} not found` };
+    if (run.status !== "completed") return { error: "This practice test has not been completed yet" };
+    const sessions = Object.values(run.modules).map((m) => db.sessions[m!.sessionId]).filter((x): x is Session => x?.status === "submitted");
+    if (!sessions.length) return { error: "This practice test has no submitted modules" };
+    return { title: run.title, sessions };
+  }
+  const s = Object.hasOwn(db.sessions, r.sessionId!) ? db.sessions[r.sessionId!] : undefined;
+  if (!s) return { error: `Session ${r.sessionId} not found` };
+  if (s.status !== "submitted") return { error: "Session has not been submitted yet" };
+  if (s.examRunId && db.examRuns[s.examRunId]?.status !== "completed") return { error: "Answers stay hidden until the whole practice test is completed" };
+  return { title: s.title, sessions: [s] };
+}
+
 export interface TutorApplyResult {
   ok: boolean;
   errors: string[];
@@ -115,12 +136,15 @@ export function applyTutorReview(db: DB, raw: string, now = new Date()): TutorAp
   const parsed = tutorReviewSchema.safeParse(json);
   if (!parsed.success) return { ok: false, errors: formatZodError(parsed.error), changes: [] };
   const r = parsed.data;
-  const s = Object.hasOwn(db.sessions, r.sessionId) ? db.sessions[r.sessionId] : undefined;
-  if (!s) return { ok: false, errors: [`Session ${r.sessionId} not found`], changes: [] };
-  if (s.status !== "submitted") return { ok: false, errors: ["Session has not been submitted yet"], changes: [] };
+  const scope = reviewScope(db, r);
+  if ("error" in scope) return { ok: false, errors: [scope.error], changes: [] };
+  const { title, sessions } = scope;
+  const sessionFor = (qid: string) => sessions.find((x) => x.questionIds.includes(qid));
+  const allQuestionIds = sessions.flatMap((x) => x.questionIds);
   const errors: string[] = [];
   const seen = new Set<string>();
   for (const g of r.grades) {
+    const s = sessionFor(g.questionId) ?? sessions[0];
     const aid = attemptId(s.id, g.questionId);
     const q = Object.hasOwn(db.questions, g.questionId) ? db.questions[g.questionId] : undefined;
     const a = db.attempts[aid];
@@ -142,14 +166,14 @@ export function applyTutorReview(db: DB, raw: string, now = new Date()): TutorAp
     }
   }
   for (const item of r.vocabulary ?? []) {
-    if (item.sourceQuestionId && (!s.questionIds.includes(item.sourceQuestionId) || !Object.hasOwn(db.questions, item.sourceQuestionId)))
+    if (item.sourceQuestionId && (!allQuestionIds.includes(item.sourceQuestionId) || !Object.hasOwn(db.questions, item.sourceQuestionId)))
       errors.push(`Vocabulary source question ${item.sourceQuestionId} is outside this session`);
   }
   if (errors.length > 0) return { ok: false, errors, changes: [] };
   const changes: string[] = [];
   let next = db;
   for (const g of r.grades) {
-    const aid = attemptId(s.id, g.questionId);
+    const aid = attemptId(sessionFor(g.questionId)!.id, g.questionId);
     if (g.invalidate) {
       next = invalidateQuestion(next, g.questionId, g.invalidReason ?? "Invalidated by tutor review", now);
       changes.push(`Invalidated ${g.questionId}`);
@@ -210,7 +234,7 @@ export function applyTutorReview(db: DB, raw: string, now = new Date()): TutorAp
         ...next.notes,
         [id]: {
           id,
-          title: `Tutor feedback — ${s.title}`,
+          title: `Tutor feedback — ${title}`,
           body: r.summary,
           kind: "explanation",
           section: null,
@@ -219,7 +243,7 @@ export function applyTutorReview(db: DB, raw: string, now = new Date()): TutorAp
           folder: "Tutor feedback",
           tags: ["tutor"],
           favorite: false,
-          linkedQuestionIds: s.questionIds,
+          linkedQuestionIds: allQuestionIds,
           linkedMistakeIds: [],
           createdAt: iso,
           updatedAt: iso,

@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Chip, Empty, Page, PageHeader, Panel } from "@/components/bits";
 import { useDB } from "@/lib/store";
 import { discardSession, startCustomSession, startSetSession } from "@/lib/actions";
+import { isExamOnly } from "@/lib/exam";
 import { formatDate, formatDuration } from "@/lib/ids";
 import { DOMAINS, SECTION_NAMES, SKILLS, skillLabel, type SectionId } from "@/lib/taxonomy";
 import { remainingMs, sessionAttempts } from "@/lib/session";
@@ -100,7 +101,7 @@ function LibraryInner() {
 
   const qMatches = (qid: string) => {
     const q = db.questions[qid];
-    if (!q || q.invalidated) return false;
+    if (!q || q.invalidated || isExamOnly(q)) return false;
     if (section !== ALL && q.section !== section) return false;
     if (domain !== ALL && q.domainId !== domain) return false;
     if (skill !== ALL && q.skillId !== skill) return false;

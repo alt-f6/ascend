@@ -6,6 +6,7 @@ import { parseNumeric } from "./grading";
 export const PRACTICE_SET_SCHEMA_VERSION = 1;
 export const VOCAB_SCHEMA_VERSION = 1;
 export const TUTOR_REVIEW_SCHEMA_VERSION = 1;
+export const ADAPTIVE_EXAM_SCHEMA_VERSION = 1;
 
 const text = (max = 20_000) => z.string().max(max);
 const optText = (max = 20_000) => z.string().max(max).optional();
@@ -143,6 +144,65 @@ export const practiceSetInputSchema = z.object({
 
 export type PracticeSetInput = z.infer<typeof practiceSetInputSchema>;
 
+// ---------- Adaptive examination packages ----------
+
+export const moduleSlotSchema = z.enum(["rw1", "rw2-lower", "rw2-higher", "math1", "math2-lower", "math2-higher"]);
+
+export const irtInputSchema = z.object({
+  a: z.number().positive().max(4),
+  b: z.number().min(-6).max(6),
+  c: z.number().min(0).lt(0.5),
+  /** "estimated" (default) or "calibrated" — calibrated requires a provenance note. */
+  source: z.enum(["estimated", "calibrated"]).optional(),
+  note: optText(1000),
+});
+
+export const examQuestionInputSchema = z.intersection(
+  questionInputSchema,
+  z.object({ pretest: z.boolean().optional(), irt: irtInputSchema.optional() }),
+);
+
+export const examModuleInputSchema = z.object({
+  id: recordId,
+  slot: moduleSlotSchema,
+  title: optText(200),
+  questions: z.array(examQuestionInputSchema).min(1).max(40),
+});
+
+const examRoutingSchema = z.union([
+  z.object({ method: z.literal("max-information") }),
+  z.object({ method: z.literal("theta-cut"), thetaCut: z.number().min(-4).max(4) }),
+]);
+
+export const examHeaderSchema = z.object({
+  id: recordId,
+  title: z.string().min(1).max(200),
+  description: optText(2000),
+  sections: z.array(sectionInput).min(1).max(2).refine((s) => new Set(s).size === s.length, "Sections must be unique"),
+  source: z.union([
+    z.string().max(200),
+    z.object({ type: z.enum(["ai", "official", "manual", "other"]).optional(), name: z.string().max(200) }),
+  ]),
+  provenance: z.object({ generator: optText(200), license: optText(500), notes: optText(2000) }).optional(),
+  routing: examRoutingSchema.optional(),
+});
+
+export const adaptiveExamInputSchema = examHeaderSchema.extend({
+  schemaVersion: z.literal(ADAPTIVE_EXAM_SCHEMA_VERSION),
+  kind: z.literal("ascend.adaptiveExam"),
+  modules: z.array(examModuleInputSchema).min(1).max(6),
+});
+
+export const adaptiveModuleInputSchema = z.object({
+  schemaVersion: z.literal(ADAPTIVE_EXAM_SCHEMA_VERSION),
+  kind: z.literal("ascend.adaptiveModule"),
+  exam: examHeaderSchema,
+  module: examModuleInputSchema,
+});
+
+export type ExamModuleInput = z.infer<typeof examModuleInputSchema>;
+export type ExamHeaderInput = z.infer<typeof examHeaderSchema>;
+
 export const vocabImportSchema = z.union([
   z.object({
     schemaVersion: z.literal(VOCAB_SCHEMA_VERSION),
@@ -155,7 +215,9 @@ export const vocabImportSchema = z.union([
 export const tutorReviewSchema = z.object({
   schemaVersion: z.literal(TUTOR_REVIEW_SCHEMA_VERSION),
   kind: z.literal("ascend.tutorReview"),
-  sessionId: z.string().min(1),
+  /** Exactly one of sessionId (one session) or examRunId (every module of an adaptive test). */
+  sessionId: z.string().min(1).optional(),
+  examRunId: z.string().min(1).optional(),
   grades: z
     .array(
       z.object({
@@ -173,7 +235,7 @@ export const tutorReviewSchema = z.object({
     .max(500),
   vocabulary: z.array(vocabItemSchema).max(500).optional(),
   summary: optText(),
-});
+}).refine((r) => (r.sessionId === undefined) !== (r.examRunId === undefined), "Provide exactly one of sessionId or examRunId");
 
 export type TutorReviewInput = z.infer<typeof tutorReviewSchema>;
 

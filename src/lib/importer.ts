@@ -22,7 +22,7 @@ export function questionContentKey(q: Question): string {
   ]);
 }
 
-function canReuseQuestion(a: Question, b: Question): boolean {
+export function canReuseQuestion(a: Question, b: Question): boolean {
   return questionContentKey(a) === questionContentKey(b)
     && JSON.stringify(a.options) === JSON.stringify(b.options)
     && a.correctAnswer === b.correctAnswer
@@ -76,13 +76,63 @@ function emptyPreview(errors: string[]): ImportPreview {
   };
 }
 
-function sourceOf(input: PracticeSetInput): { name: string; type: SourceType } {
+export function sourceOf(input: Pick<PracticeSetInput, "source">): { name: string; type: SourceType } {
   if (typeof input.source === "string") {
     const n = input.source;
     const type: SourceType = /unofficial/i.test(n) ? "ai" : /official|college ?board|bluebook/i.test(n) ? "official" : /manual/i.test(n) ? "manual" : "ai";
     return { name: n, type };
   }
   return { name: input.source.name, type: input.source.type ?? "ai" };
+}
+
+/** Build a stored Question from validated input, resolving the official taxonomy. */
+export function questionFromInput(
+  qi: QuestionInput,
+  where: string,
+  ctx: { id: string; setIds: string[]; sourceName: string; sourceType: SourceType; now: string; examIds?: string[] },
+): { question?: Question; errors: string[]; warnings: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const domain = findDomain(qi.section, qi.domain);
+  const skill = findSkill(qi.section, qi.skill);
+  if (!skill) return { errors: [`${where}: unknown skill "${qi.skill}" for section ${qi.section}`], warnings };
+  if (!domain) warnings.push(`${where}: domain "${qi.domain}" not recognized; using "${getDomain(skill.domainId)?.name}"`);
+  else if (domain.id !== skill.domainId)
+    warnings.push(`${where}: skill "${skill.name}" belongs to "${getDomain(skill.domainId)?.name}", not "${domain.name}"; corrected`);
+  const options = normalizeOptions(qi.options);
+  const key = qi.correctAnswer === undefined || qi.correctAnswer === null ? null : String(qi.correctAnswer).trim();
+  if (qi.type === "spr" && options?.length) warnings.push(`${where}: numeric-response question has options; they will be ignored`);
+  const q: Question = {
+    id: ctx.id,
+    setIds: ctx.setIds,
+    section: qi.section,
+    domainId: skill.domainId,
+    skillId: skill.id,
+    ...(qi.subskill ? { subskill: qi.subskill } : {}),
+    difficulty: qi.difficulty,
+    type: qi.type,
+    ...(qi.passage ? { passage: qi.passage } : {}),
+    ...(qi.secondaryPassage ? { secondaryPassage: qi.secondaryPassage } : {}),
+    prompt: qi.prompt,
+    ...(qi.type === "mcq" && options ? { options } : {}),
+    correctAnswer: key && qi.type === "mcq" ? key.toUpperCase() : key,
+    ...(qi.acceptedAnswers ? { acceptedAnswers: [...new Set(qi.acceptedAnswers.map((a) => qi.type === "mcq" ? String(a).trim().toUpperCase() : String(a).trim()))].sort() } : {}),
+    ...(qi.gradingTolerance !== undefined ? { gradingTolerance: qi.gradingTolerance } : {}),
+    ...(qi.explanation ? { explanation: qi.explanation } : {}),
+    ...(qi.alternativeSolution ? { alternativeSolution: qi.alternativeSolution } : {}),
+    ...(qi.desmosStrategy ? { desmosStrategy: qi.desmosStrategy } : {}),
+    ...(qi.vocabulary?.length ? { vocabulary: qi.vocabulary } : {}),
+    tags: qi.tags ?? [],
+    ...(qi.table ? { table: qi.table } : {}),
+    ...(qi.graph ? { graph: qi.graph } : {}),
+    sourceName: ctx.sourceName,
+    sourceType: ctx.sourceType,
+    unofficial: ctx.sourceType !== "official",
+    contentHash: "",
+    createdAt: ctx.now,
+    ...(ctx.examIds?.length ? { examIds: ctx.examIds } : {}),
+  };
+  return { question: { ...q, contentHash: hashString(questionContentKey(q)) }, errors, warnings };
 }
 
 /**
@@ -113,50 +163,12 @@ export function previewPracticeSetImport(db: DB, raw: string, opts: { asCopy?: b
     const where = `questions.${idx} (${qi.id})`;
     if (seen.has(qi.id)) errors.push(`${where}: duplicate question id within this file`);
     seen.add(qi.id);
-    const domain = findDomain(qi.section, qi.domain);
-    const skill = findSkill(qi.section, qi.skill);
-    if (!skill) {
-      errors.push(`${where}: unknown skill "${qi.skill}" for section ${qi.section}`);
-      return;
-    }
-    if (!domain) warnings.push(`${where}: domain "${qi.domain}" not recognized; using "${getDomain(skill.domainId)?.name}"`);
-    else if (domain.id !== skill.domainId)
-      warnings.push(`${where}: skill "${skill.name}" belongs to "${getDomain(skill.domainId)?.name}", not "${domain.name}"; corrected`);
     if (input.section !== "mixed" && qi.section !== input.section)
       warnings.push(`${where}: section ${qi.section} differs from set section ${input.section}`);
-    const options = normalizeOptions(qi.options);
-    const key = qi.correctAnswer === undefined || qi.correctAnswer === null ? null : String(qi.correctAnswer).trim();
-    if (qi.type === "spr" && options?.length) warnings.push(`${where}: numeric-response question has options; they will be ignored`);
-    const q: Question = {
-      id: qi.id + suffix,
-      setIds: [setId],
-      section: qi.section,
-      domainId: skill.domainId,
-      skillId: skill.id,
-      ...(qi.subskill ? { subskill: qi.subskill } : {}),
-      difficulty: qi.difficulty,
-      type: qi.type,
-      ...(qi.passage ? { passage: qi.passage } : {}),
-      ...(qi.secondaryPassage ? { secondaryPassage: qi.secondaryPassage } : {}),
-      prompt: qi.prompt,
-      ...(qi.type === "mcq" && options ? { options } : {}),
-      correctAnswer: key && qi.type === "mcq" ? key.toUpperCase() : key,
-      ...(qi.acceptedAnswers ? { acceptedAnswers: [...new Set(qi.acceptedAnswers.map((a) => qi.type === "mcq" ? String(a).trim().toUpperCase() : String(a).trim()))].sort() } : {}),
-      ...(qi.gradingTolerance !== undefined ? { gradingTolerance: qi.gradingTolerance } : {}),
-      ...(qi.explanation ? { explanation: qi.explanation } : {}),
-      ...(qi.alternativeSolution ? { alternativeSolution: qi.alternativeSolution } : {}),
-      ...(qi.desmosStrategy ? { desmosStrategy: qi.desmosStrategy } : {}),
-      ...(qi.vocabulary?.length ? { vocabulary: qi.vocabulary } : {}),
-      tags: qi.tags ?? [],
-      ...(qi.table ? { table: qi.table } : {}),
-      ...(qi.graph ? { graph: qi.graph } : {}),
-      sourceName: source.name,
-      sourceType,
-      unofficial: sourceType !== "official",
-      contentHash: "",
-      createdAt: now,
-    };
-    questions.push({ ...q, contentHash: hashString(questionContentKey(q)) });
+    const built = questionFromInput(qi, where, { id: qi.id + suffix, setIds: [setId], sourceName: source.name, sourceType, now });
+    errors.push(...built.errors);
+    warnings.push(...built.warnings);
+    if (built.question) questions.push(built.question);
   });
 
   const reused: string[] = [];
